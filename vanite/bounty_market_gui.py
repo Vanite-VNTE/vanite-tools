@@ -8,6 +8,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 from . import settings, transport
 from .bounty_market import Bounty, BountyMarket, MIN_SEARCH_BLOCKS, coins
+from .ledger import parse_coins
 
 
 class MarketplacePane(ttk.Frame):
@@ -139,9 +140,9 @@ class MarketplacePane(ttk.Frame):
                 head, jobs, cursor = market.page(old_head if more else None, old_cursor if more else None)
             address, _ = settings.local_wallet(self.window.directory)
             balance = market.node.rpc("vanity_account", "0x" + address, head["hash"])
-            return head, jobs, cursor, address, balance["free"]
+            return head, jobs, cursor, address, balance["free"], set(market.local_ids(matches_only=True))
         def display(result):
-            head, jobs, cursor, address, free = result
+            head, jobs, cursor, address, free, matches = result
             selected = self.table.selection()
             self.head, self.cursor, self.address = head, cursor, "0x" + address
             self.loaded, self.follow_head, self.last_read = True, not (more or mine or ident), time.monotonic()
@@ -152,7 +153,7 @@ class MarketplacePane(ttk.Frame):
                 if j.status == "open":
                     if not j.searchable(head["height"]):
                         status = "Closing"
-                    elif market.match_file(j.ident).is_file():
+                    elif j.ident in matches:
                         status = "Match saved"
                 self.table.insert("", "end", iid=j.ident, values=(j.kind, j.pattern, coins(j.amount), j.refund, status))
             if selected and selected[0] in self.jobs:
@@ -200,7 +201,7 @@ class MarketplacePane(ttk.Frame):
             self.activity.set(f"Choose an open bounty with at least {MIN_SEARCH_BLOCKS} blocks before refund.")
             return
         try:
-            saved = self.market().match_file(job.ident).is_file()
+            saved = job.ident in self.market().local_ids(matches_only=True)
         except ValueError as exc:
             self.activity.set(str(exc))
             return
@@ -267,7 +268,7 @@ class MarketplacePane(ttk.Frame):
         if not job:
             return
         try:
-            saved = self.market().match_file(job.ident).is_file()
+            saved = job.ident in self.market().local_ids(matches_only=True)
         except ValueError as exc:
             self.wallet_status.set(str(exc))
             return
@@ -295,7 +296,9 @@ class MarketplacePane(ttk.Frame):
         form = ttk.Frame(dialog, padding=14)
         form.pack(fill="both", expand=True)
         kind, pattern, amount, lifetime = [tk.StringVar(dialog, s) for s in ("prefix", "", "", "72")]
-        message = tk.StringVar(dialog, "Posting locks the reward and pays a one-test-coin fee from your local wallet.")
+        message = tk.StringVar(dialog, f"Posting costs 1 test VNTE and locks the reward. The chain accepts 6–1440 blocks. "
+                               f"Reference finders need at least {MIN_SEARCH_BLOCKS} remaining, more when the pool is busy. "
+                               "Allow additional time to find the pattern.")
         for i, (name, var) in enumerate((("Match type", kind), ("Hex pattern", pattern), ("Reward in test VNTE", amount),
                                          ("Lifetime in blocks", lifetime))):
             ttk.Label(form, text=name).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
@@ -305,7 +308,6 @@ class MarketplacePane(ttk.Frame):
                 widget.focus_set()
         ttk.Label(form, textvariable=message, wraplength=350).grid(row=4, columnspan=2, sticky="w", pady=8)
         def submit():
-            from chain.localnet.wallet import parse_coins
             try:
                 value = pattern.get().strip().lower()
                 count = int(lifetime.get())

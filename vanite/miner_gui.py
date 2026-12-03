@@ -106,7 +106,7 @@ HISTORY_LIMIT = 100
 
 
 class MinerWindow:
-    def __init__(self, root, network, directory, url=None):
+    def __init__(self, root, network, directory, url=None, *, overrides=None, bounty_id=None):
         self.root = root
         self.network = network
         self.directory = Path(directory).expanduser().resolve()
@@ -131,9 +131,15 @@ class MinerWindow:
         except (OSError, TypeError, ValueError):
             options = Options(node=network.default_rpc if isinstance(network, SdkNetwork) else "", personal_search=False)
             note = "Saved settings could not be read. Check the fields before starting."
+        options = replace(options, **(overrides or {}), node=options.node if url is None else url).checked()
+        if bounty_id is not None:
+            market = BountyMarket(network, options.node, self.directory)
+            job = market.searchable_listing(bounty_id)
+            self.search_target.select(job)
+            note = f"Selected bounty {job.ident} ({job.kind} {job.pattern}). Press Start mining to search."
         self.prefix = tk.StringVar(root, options.prefix)
         self.personal_search = tk.BooleanVar(root, options.personal_search)
-        self.node = tk.StringVar(root, options.node if url is None else url)
+        self.node = tk.StringVar(root, options.node)
         self.backend = tk.StringVar(root, options.backend.upper())
         self.device = tk.StringVar(root, options.device)
         self.recipient = tk.StringVar(root, options.recipient)
@@ -342,7 +348,7 @@ class MinerWindow:
             self._state("Check settings", str(exc), True)
             return
         self.personal_search.set(options.personal_search)
-        if self.search_target is not None:
+        if bounty is not None:
             self.search_target.select(bounty)
         self.stop.clear()
         self.samples.clear()
@@ -362,6 +368,10 @@ class MinerWindow:
 
     def _work(self, options):
         try:
+            job = self.search_target.get() if self.search_target else None
+            if job and BountyMarket(self.network, options.node or self.network.default_rpc,
+                                    self.directory).searchable_listing(job.ident) != job:
+                raise ValueError("The selected bounty changed. Refresh the marketplace and choose it again.")
             stats = run_session(self.network, self.directory, options, self.stop, self.events.put, self.search_target)
             self.events.put({"event": "finished", "stats": stats})
         except Exception as exc:
@@ -505,7 +515,7 @@ class MinerWindow:
             self.root.destroy()
 
 
-def launch(manifest, directory, url=None):
+def launch(manifest, directory, url=None, *, overrides=None, bounty_id=None):
     root = tk.Tk()
     try:
         network = gui_network(manifest)
@@ -514,5 +524,9 @@ def launch(manifest, directory, url=None):
         messagebox.showerror("Vanite Miner", str(exc), parent=root)
         root.destroy()
         return
-    MinerWindow(root, network, directory, url)
+    try:
+        MinerWindow(root, network, directory, url, overrides=overrides, bounty_id=bounty_id)
+    except Exception:
+        root.destroy()
+        raise
     root.mainloop()

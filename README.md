@@ -6,9 +6,9 @@ Three applications connect to a Vanite full node. The miner searches for blocks 
 
 Use Python 3.11 or newer. Tk is needed for the desktop interfaces. On Debian install `python3-tk`. In a Python virtual environment, run `python -m pip install .`. You can also run the applications as `python -m vanite wallet`, `python -m vanite miner` and `python -m vanite explorer` from the source directory.
 
-Mining additionally needs `vanite-worker`, a Rust application with CPU and OpenCL backends. Build it with Rust 1.95 or later. The miner finds the release binary in the source tree. For an installed Python package, place the worker on PATH or set `VANITE_WORKER` to its full path. GPU mode needs the device vendor's OpenCL driver.
+The Windows and Linux x86-64 release kits include the native CPU/OpenCL worker in `bin/`. From the extracted kit, install with `python -m pip install .` in an active virtual environment. This installs the matching worker alongside the commands. You can then run `vanite-miner --gui` or `python -m vanite miner --gui` from any directory in that environment. GPU mode needs the device vendor's OpenCL driver. [Tools releases](https://github.com/Vanite-VNTE/vanite-tools/releases)
 
-The Windows and Linux release kits include the native worker in `bin/`. From an extracted kit, install the Python dependencies with `python -m pip install .`, then start `python -m vanite miner --gui` in that same directory. [Tools releases](https://github.com/Vanite-VNTE/vanite-tools/releases)
+For a source checkout, build the worker with Rust 1.95 or later. Running the module in the checkout finds the built worker. For a source-only Python installation, set `VANITE_WORKER` to the executable's full path or place it on PATH.
 
 ~~~sh
 cargo build --manifest-path worker/Cargo.toml --locked --release
@@ -24,6 +24,8 @@ vanite-miner --backend gpu --device 0 --bounty 0x<opening-id>
 
 Block-only mining needs no address pattern. The GPU checks both predicates when a bounty is selected. The GUI marketplace lists and pages through jobs, shows the buyer's pattern and expiry, and lets the finder save a match and claim it. Use Ctrl+C to stop the command-line miner. `--recipient` sets the block reward address. Bounty payouts always use the finder account bound in the signed reservation.
 
+With `--gui`, explicit `--rpc`, `--backend`, `--device` and `--recipient` override saved settings. Use `--prefix HEX` for a personal search or `--bounty ID` to select an open bounty on the chosen node. Review the settings and press **Start mining**.
+
 ## Wallet
 
 ~~~sh
@@ -38,7 +40,21 @@ vanite-wallet recover 0x<opening-id>
 vanite-wallet resume
 ~~~
 
-Values entered as coins are in VNTE. All transaction signatures are created locally. The default wallet directory is `~/.vanite`. Pass `--directory PATH` before the wallet command to select or reuse a participant wallet. Keep a private backup of the entire directory. User-only filesystem permissions protect raw keys and finder offsets. The files contain plaintext secrets. Claims need a funded finder account and enough remaining blocks for the reservation and disclosure margin.
+Amounts are in VNTE. The wallet signs locally and defaults to `~/.vanite`. Claims require funds for two 1 VNTE fees. Consensus accepts a lifetime of 6–1,440 blocks. Reference finders need at least 16 blocks remaining to start a claim, plus additional time under transaction-pool load. Allow time to find the pattern, too. The buyer command checks the current minimum before signing. For an intentionally short listing, `post --allow-short-lifetime` accepts the consensus range. A reveal discloses the offset on broadcast. Payment depends on successful inclusion on the selected branch.
+
+### Reusing a v2 wallet
+
+Stop the old wallet and make a private backup of its entire directory. New wallets use an owner-only wallet directory. When restoring existing files, check the folder and backup permissions yourself (mode `0700` for private directories on Linux, or an owner-only Windows ACL). Account secrets, buyer keys and finder offsets are stored in plaintext.
+
+- **Desktop wallet.** If the original directory contains `wallet/buyer-key.json`, use `vanite-wallet --directory OLD_DIRECTORY address` and verify the receiving address. If the old directory also contains a standalone wallet, select the desktop wallet explicitly with `--directory OLD_DIRECTORY/wallet`.
+- **Standalone participant wallet.** The original directory contains a `0x…json` file named for the v2 genesis hash. Import into a fresh directory with the command below. It verifies the keys and copies the original journal, including buyer keys, finder offsets and any pending signed transaction. Import runs offline. Use `resume` when you intend to resume a pending submission.
+
+~~~sh
+vanite-wallet --directory NEW_DIRECTORY import-v2 OLD_DIRECTORY --expect-address 0xYOUR_ADDRESS
+vanite-wallet --directory NEW_DIRECTORY address
+~~~
+
+Compare the result with the original receiving address before using `NEW_DIRECTORY` for the wallet or miner.
 
 ## Explorer
 

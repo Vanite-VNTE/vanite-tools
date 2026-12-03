@@ -10,10 +10,13 @@ import time
 from threading import Event
 from typing import Callable
 from . import protocol as ref
+from .keys import replace_private
 DOMAIN = b"VanityPoW/bounty-v1/transaction\0"
 TRANSFER_DOMAIN = b"VanityPoW/labchain-v1/transaction\0"
 PARTICIPANT_CONFIRMATIONS = 3
 PARTICIPANT_MARGIN = 12
+MIN_SEARCH_BLOCKS = PARTICIPANT_CONFIRMATIONS + PARTICIPANT_MARGIN + 1
+
 def parse_coins(value, decimals):
     if len(value) > 21 + decimals or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
         raise ValueError("Enter a positive coin amount using decimal digits.")
@@ -76,6 +79,9 @@ class Wallet:
         pending = len(self.rpc("author_pendingExtrinsics"))
         return max(self.context.margin, (pending + 3) // 3 + 1)
 
+    def minimum_claim_window(self):
+        return self.context.confirmations + self.inclusion_margin() + 1
+
     def pause(self):
         if self.context.cancel is None:
             time.sleep(0.5)
@@ -86,19 +92,7 @@ class Wallet:
         return self.accounts["participant"]
 
     def save(self):
-        temporary = self.path.with_suffix(".tmp")
-        with temporary.open("w") as out:
-            json.dump(self.data, out)
-            out.flush()
-            os.fsync(out.fileno())
-        temporary.replace(self.path)
-        if os.name == "nt":
-            return
-        directory_fd = os.open(self.context.directory, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        replace_private(self.path, json.dumps(self.data).encode())
 
     def status(self):
         head = self.head()
@@ -293,7 +287,7 @@ class Wallet:
             os.fsync(output.fileno())
         return result
 
-    def open(self, kind, pattern, amount, lifetime):
+    def open(self, kind, pattern, amount, lifetime, *, allow_short_lifetime=False):
         if kind not in ("prefix", "suffix"):
             raise ValueError("Choose a prefix or suffix bounty.")
         if not re.fullmatch("[0-9a-f]{1,40}", pattern):
@@ -302,6 +296,11 @@ class Wallet:
             raise ValueError(
                 "Use a positive u64 amount and a lifetime of 6 to 1440 blocks."
             )
+        if not allow_short_lifetime:
+            minimum = self.minimum_claim_window()
+            if lifetime < minimum:
+                raise ValueError(f"Reference finders need at least {minimum} remaining blocks at current pool load. "
+                                 "Choose a longer lifetime to leave time for searching.")
         free = self.rpc("vanity_account", self.account("buyer")["address"], None)["free"]
         if free < amount + self.coin:
             raise ValueError(
@@ -381,10 +380,7 @@ class Wallet:
             raise ValueError("The bounty is past its reservation cutoff.")
 
         def check_window():
-            if (
-                self.head()["height"] + self.context.confirmations + self.inclusion_margin()
-                >= record["refund"]
-            ):
+            if record["refund"] - self.head()["height"] < self.minimum_claim_window():
                 raise ValueError(
                     "Insufficient time to confirm and deliver. The finder kept the offset private."
                 )

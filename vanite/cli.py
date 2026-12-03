@@ -6,6 +6,7 @@ import threading
 
 from . import settings
 from .bounty_market import BountyMarket, SearchTarget
+from .ledger import MIN_SEARCH_BLOCKS
 from .sdk_mining import PUBLIC_V2
 from .transport import public_origin
 
@@ -27,6 +28,9 @@ def wallet():
     commands = parser.add_subparsers(dest="action", required=True)
     for name in ("address", "status", "resume", "list"):
         commands.add_parser(name)
+    migrate = commands.add_parser("import-v2", help="import a standalone v2 participant wallet offline")
+    migrate.add_argument("source", type=Path, help="original wallet directory or genesis-named JSON file")
+    migrate.add_argument("--expect-address", help="verify the original 0x-prefixed receiving address")
     send = commands.add_parser("send")
     send.add_argument("destination")
     send.add_argument("amount", help="amount in VNTE")
@@ -34,11 +38,17 @@ def wallet():
     post.add_argument("kind", choices=("prefix", "suffix"))
     post.add_argument("pattern")
     post.add_argument("amount", help="bounty principal in VNTE")
-    post.add_argument("lifetime", type=int, help="lifetime in blocks")
+    post.add_argument("lifetime", type=int, help=f"6–1440 blocks on-chain; reference finders need at least "
+                      f"{MIN_SEARCH_BLOCKS} remaining and more when the transaction pool is busy")
+    post.add_argument("--allow-short-lifetime", action="store_true",
+                      help="explicitly permit a protocol-valid lifetime below the reference finder's current minimum")
     for name in ("show", "claim", "recover"):
         commands.add_parser(name).add_argument("id")
     args = parser.parse_args()
     try:
+        if args.action == "import-v2":
+            from .wallet_import import import_v2
+            return output(import_v2(args.source, args.directory, PUBLIC_V2, args.expect_address))
         if args.action == "address":
             address, _ = settings.local_wallet(args.directory)
             return output({"address": "0x" + address})
@@ -55,7 +65,8 @@ def wallet():
                 if not cursor:
                     return
                 head, page, cursor = market.page(head, cursor)
-        fields = {k: v for k, v in vars(args).items() if k in {"destination","amount","kind","pattern","lifetime"}}
+        fields = {k: v for k, v in vars(args).items()
+                  if k in {"destination", "amount", "kind", "pattern", "lifetime", "allow_short_lifetime"}}
         output(market.transact(args.action, ident=getattr(args, "id", None), **fields))
     except (ValueError, KeyError, OSError, RuntimeError) as exc:
         parser.exit(1, f"{exc}\n")
@@ -64,10 +75,11 @@ def wallet():
 def miner():
     parser = argparse.ArgumentParser(description="Mine Vanite blocks and optionally search for an address")
     common(parser)
+    parser.set_defaults(rpc=None)
     parser.add_argument("--gui", action="store_true", help="open the miner and bounty marketplace")
-    parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
-    parser.add_argument("--device", default="0", help="OpenCL device index")
-    parser.add_argument("--recipient", default="", help="reward address, defaults to your local wallet")
+    parser.add_argument("--backend", choices=("cpu", "gpu"))
+    parser.add_argument("--device", help="OpenCL device index")
+    parser.add_argument("--recipient", help="reward address, defaults to your local wallet")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--bounty", help="search for this bounty while mining")
     search.add_argument("--prefix", help="search for a personal vanity prefix")
@@ -76,17 +88,17 @@ def miner():
         from .mining_session import Options, run_session
         if args.gui:
             from .miner_gui import launch
-            return launch(None, args.directory, args.rpc)
+            overrides = {k: getattr(args, k) for k in ("backend", "device", "recipient", "prefix")
+                         if getattr(args, k) is not None}
+            if args.prefix is not None or args.bounty is not None:
+                overrides["personal_search"] = bool(args.prefix)
+            return launch(None, args.directory, args.rpc, overrides=overrides, bounty_id=args.bounty)
+        url = args.rpc or PUBLIC_V2.default_rpc
         target = SearchTarget()
-        if args.bounty:
-            market = BountyMarket(PUBLIC_V2, args.rpc, args.directory)
-            head = market.node.tip()
-            bounty = market.listing(args.bounty, head)
-            if not bounty.searchable(head["height"]):
-                raise ValueError("The bounty is closed or too near its refund height.")
-            target.select(bounty)
-        options = Options(args.prefix or "", args.rpc, args.backend, args.device,
-                          args.recipient, bool(args.prefix))
+        if args.bounty is not None:
+            target.select(BountyMarket(PUBLIC_V2, url, args.directory).searchable_listing(args.bounty))
+        options = Options(args.prefix or "", url, args.backend or "cpu", args.device or "0",
+                          args.recipient or "", bool(args.prefix))
         run_session(PUBLIC_V2, args.directory, options, threading.Event(),
                     lambda event: print(json.dumps(event), flush=True), target)
     except KeyboardInterrupt:

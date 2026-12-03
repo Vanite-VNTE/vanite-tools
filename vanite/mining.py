@@ -100,19 +100,8 @@ class _BuyerStream:
 
 
 def _atomic_json(path, value):
-    path = Path(path)
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("wb") as output:
-        output.write(transport.canonical(value) + b"\n")
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(temporary, path)
-    if os.name != "nt":
-        descriptor = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+    from .keys import replace_private
+    replace_private(path, transport.canonical(value) + b"\n")
 
 
 @contextmanager

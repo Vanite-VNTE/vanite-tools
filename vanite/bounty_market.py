@@ -7,7 +7,7 @@ import re
 import secrets
 import threading
 
-from .ledger import PARTICIPANT_CONFIRMATIONS, PARTICIPANT_MARGIN
+from .ledger import MIN_SEARCH_BLOCKS
 from . import protocol as ref
 from . import settings, transport
 from .ownership import FileLease
@@ -16,7 +16,6 @@ from .sdk_mining import SdkMiningNode, _compact, rpc_hash
 # FRAME Twox128("Bounties") for both the pallet name and the storage map name.
 STORAGE_PREFIX = "0x" + "a37f719efab16103103a0c8c2c784ce1" * 2
 PAGE = 24
-MIN_SEARCH_BLOCKS = PARTICIPANT_CONFIRMATIONS + PARTICIPANT_MARGIN + 1
 
 
 @dataclass(frozen=True)
@@ -112,11 +111,18 @@ class BountyMarket:
     def __init__(self, network, url, directory):
         self.node = SdkMiningNode(url, network.chain_id)
         self.directory = Path(directory)
-        self.vault = self.directory / "wallet" / "bounties" / network.chain_id.hex()
+        self.vault = settings.wallet_directory(self.directory) / "bounties" / network.chain_id.hex()
 
     def listing(self, ident, head):
         ident = "0x" + rpc_hash(ident).hex()
         return Bounty.from_record(ident, self.node.rpc("vanity_bounty", ident, head["hash"]))
+
+    def searchable_listing(self, ident):
+        head = self.node.tip()
+        job = self.listing(ident, head)
+        if not job.searchable(head["height"]):
+            raise ValueError("The bounty is closed or too near its refund height.")
+        return job
 
     def page(self, head=None, cursor=None):
         if head is None:
@@ -151,11 +157,12 @@ class BountyMarket:
                 from .mining import _atomic_json
                 _atomic_json(path, {"offset": f"{offset:064x}", "address": address})
 
-    def local_ids(self):
+    def local_ids(self, *, matches_only=False):
         ids = {"0x" + p.stem[6:] for p in self.vault.glob("match-*.json")}
         state = self.vault / ("0x" + self.node.chain_id.hex() + ".json")
         if state.exists():
-            ids.update(json.loads(state.read_text())["jobs"])
+            jobs = json.loads(state.read_bytes())["jobs"]
+            ids.update(ident for ident, job in jobs.items() if not matches_only or job.get("offset"))
         return sorted(ids)
 
     def transact(self, action, *, ident=None, cancel=None, **fields):
@@ -208,7 +215,8 @@ class BountyMarket:
             if action == "send":
                 return wallet.send(fields["destination"], parse_coins(fields["amount"], wallet.decimals))
             if action == "post":
-                return wallet.open(fields["kind"], fields["pattern"], parse_coins(fields["amount"], wallet.decimals), fields["lifetime"])
+                return wallet.open(fields["kind"], fields["pattern"], parse_coins(fields["amount"], wallet.decimals),
+                                   fields["lifetime"], allow_short_lifetime=fields.get("allow_short_lifetime", False))
             if action != "claim":
                 raise ValueError("Unknown marketplace action.")
             ident = wallet.ident(ident)
@@ -217,14 +225,17 @@ class BountyMarket:
                 return self._paid_receipt(wallet.show(ident), address)
             if record["state"]["status"] == "expired":
                 raise ValueError("The bounty expired and its reward was refunded.")
-            match = self.match_file(ident)
-            if not match.is_file():
-                raise ValueError("Search this bounty to save a matching offset first.")
+            offset = wallet.jobs.get(ident, {}).get("offset")
+            if not offset:
+                match = self.match_file(ident)
+                if not match.is_file():
+                    raise ValueError("Search this bounty to save a matching offset first.")
+                offset = json.loads(match.read_bytes())["offset"]
             fees = 2 if record["state"]["status"] == "open" else 1
             balance = wallet_rpc("vanity_account", "0x" + address, None)
             if balance["free"] < fees * wallet.coin:
                 raise ValueError(f"Fund the local finder wallet 0x{address} with {fees} test VNTE for fees.")
-            wallet.reserve(ident, found_offset=json.loads(match.read_text())["offset"])
+            wallet.reserve(ident, found_offset=offset)
             return self._paid_receipt(wallet.reveal(ident, advance=True), address)
 
     @staticmethod
