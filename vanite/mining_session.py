@@ -1,10 +1,13 @@
 """CPU and OpenCL session setup shared by the CLI and desktop miner."""
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import re
 import subprocess
 
 from . import mining, settings, transport
+from .keys import private_directory
+from .ownership import FileLease
 from .bounty_market import BountyMarket
 from .sdk_mining import SdkMiningNode
 
@@ -17,13 +20,16 @@ class Options:
     device: str = "0"
     recipient: str = ""
     personal_search: bool = False
+    public_request: str = ""
 
     def checked(self):
         if type(self.personal_search) is not bool or not all(isinstance(value, str) for value in (
-                self.prefix, self.node, self.backend, self.device, self.recipient)):
+                self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request)):
             raise ValueError("Invalid miner settings")
         search = self.personal_search and bool(self.prefix.strip())
         prefix = self.prefix.strip().lower().removeprefix("0x")
+        if self.personal_search and self.public_request and not prefix:
+            raise ValueError("Enter the vanity prefix requested by your friend.")
         if search and not re.fullmatch(r"[a-f0-9?]{1,40}", prefix):
             raise ValueError("Enter a prefix of 1–40 hex digits. A ? matches any one digit.")
         node = self.node.strip()
@@ -38,7 +44,8 @@ class Options:
         recipient = self.recipient.strip().lower().removeprefix("0x")
         if self.recipient.strip() and not re.fullmatch(r"[0-9a-f]{40}", recipient):
             raise ValueError("The reward address must contain 40 hex digits")
-        return Options(prefix, node, backend, device, recipient, search)
+        request = str(Path(self.public_request).expanduser().resolve()) if self.public_request else ""
+        return Options(prefix, node, backend, device, recipient, search, request)
 
 
 def gpu_work_sizes(device, prefix):
@@ -81,10 +88,20 @@ def run_session(network, directory, options, stop, report, search_target=None):
         if stop.is_set():
             return
     if options.personal_search:
-        _, buyer_key = settings.local_wallet(directory / network.chain_id.hex() / "vanity")
-        cfg.update(spool_dir=cfg["output_dir"], output_dir=str(buyer_key.parent / "receipts"),
+        chain = directory / network.chain_id.hex()
+        if options.public_request:
+            request = options.public_request
+            receipts = chain / "friend-receipts"
+            with FileLease(chain / "friend-receipts-init", wait=15, busy_message="Another miner is setting up receipts."):
+                if not receipts.is_dir():
+                    private_directory(receipts)
+        else:
+            _, buyer_key = settings.local_wallet(chain / "vanity")
+            request = str(buyer_key.with_name("public-request.json"))
+            receipts = buyer_key.parent / "receipts"
+        cfg.update(spool_dir=cfg["output_dir"], output_dir=str(receipts),
                    vanity={"mode": "local", "patterns": [options.prefix],
-                           "public_request": str(buyer_key.with_name("public-request.json"))})
+                           "public_request": request})
     report({"event": "connected", "node": url, "recipient": cfg["recipient"]})
     return mining.run(cfg, stop_event=stop, logger=report, search_target=search_target,
                       bounty_market=BountyMarket(network, url, directory) if search_target else None)

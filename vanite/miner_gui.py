@@ -14,9 +14,12 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
+from uuid import uuid4
 
 from .protocol import unhex
 from . import keys as client
+from .keys import export_receipt_key as export_key
+from .mining import read_public_request
 from . import protocol as ref
 from . import transport
 from .mining_session import Options, run_session
@@ -72,31 +75,16 @@ def read_match(path):
     return path, address.hex(), receipt["pattern"]
 
 
-def recent_matches(receipts, limit=100):
+def recent_matches(receipts, limit=100, *, other_directories=()):
     def entries():
-        for path in receipts.glob("receipt-*.json"):
-            yield path.stat().st_mtime_ns, path
+        for directory in (receipts, *other_directories):
+            for path in directory.glob("receipt-*.json"):
+                yield path.stat().st_mtime_ns, path
     for _, path in nlargest(limit, entries()):
         try:
             yield read_match(path)
         except (OSError, ValueError, TypeError, KeyError):
             continue
-
-
-def export_key(wallet, receipt_path):
-    receipt = transport.decode(receipt_path.read_bytes())
-    address = unhex(receipt["address"], 20).hex()
-    export = wallet / f"vanity-{address}.hex"
-    try:
-        client.recover(wallet / "buyer-key.json", receipt_path, export)
-    except FileExistsError:
-        # An earlier export may have succeeded before the app was closed.
-        raw = export.read_text(encoding="ascii").strip()
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
-            raise ValueError("The existing key file is incomplete. It was preserved.")
-        if ref.address(client.public_from_secret(int(raw, 16))).hex() != address:
-            raise ValueError("The existing key belongs to another address. It was preserved.")
-    return export
 
 
 BG, CARD, FIELD = "#101925", "#1a2938", "#101e2a"
@@ -113,6 +101,7 @@ class MinerWindow:
         chain = self.directory / network.chain_id.hex()
         self.settings = chain / "desktop-miner.json"
         self.wallet = chain / "vanity" / "wallet"
+        self.friend_receipts = chain / "friend-receipts"
         self.stop = threading.Event()
         self.search_target = SearchTarget() if isinstance(network, SdkNetwork) else None
         self.marketplace = None
@@ -139,6 +128,7 @@ class MinerWindow:
             note = f"Selected bounty {job.ident} ({job.kind} {job.pattern}). Press Start mining to search."
         self.prefix = tk.StringVar(root, options.prefix)
         self.personal_search = tk.BooleanVar(root, options.personal_search)
+        self.public_request = tk.StringVar(root, options.public_request)
         self.node = tk.StringVar(root, options.node)
         self.backend = tk.StringVar(root, options.backend.upper())
         self.device = tk.StringVar(root, options.device)
@@ -154,7 +144,8 @@ class MinerWindow:
         self._layout()
         self._controls()
         try:
-            for path, address, pattern in recent_matches(self.wallet / "receipts", HISTORY_LIMIT):
+            for path, address, pattern in recent_matches(self.wallet / "receipts", HISTORY_LIMIT,
+                                                        other_directories=(self.friend_receipts,)):
                 self.results.insert("", "end", iid=str(path), values=(pattern, address))
         except OSError as exc:
             self.detail.set(f"Could not load saved matches. {exc}")
@@ -221,9 +212,9 @@ class MinerWindow:
         setup.columnconfigure(0, weight=3)
         setup.columnconfigure(1, weight=1)
         node_label = "Node RPC URL" if isinstance(self.network, SdkNetwork) else "Node URL  ·  blank for automatic"
-        fields = (("Search personal vanity prefix", self.prefix, 0, 0, 1), ("Backend", self.backend, 0, 1, 1),
-                  ("GPU index", self.device, 0, 2, 1), (node_label, self.node, 2, 0, 3),
-                  ("Reward address", self.recipient, 4, 0, 3))
+        fields = (("Search vanity prefix", self.prefix, 0, 0, 1), ("Backend", self.backend, 0, 1, 1),
+                  ("GPU index", self.device, 0, 2, 1), (node_label, self.node, 4, 0, 3),
+                  ("Reward address", self.recipient, 6, 0, 3))
         for title, var, row, col, span in fields:
             pad = (0, 8) if col < 2 and span == 1 else 0
             if var is self.prefix:
@@ -243,8 +234,21 @@ class MinerWindow:
                 self.prefix_entry = widget
             self.controls.append(widget)
             widget.grid(row=row + 1, column=col, columnspan=span, sticky="ew", padx=pad, pady=(0, 3))
+        label(setup, "Friend’s public request (leave blank for your own address)", size=9, color=MUTED).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(4, 2))
+        self.request_entry = ttk.Entry(setup, textvariable=self.public_request, width=20)
+        self.request_entry.grid(row=3, column=0, sticky="ew", padx=(0, 8))
+        choose = ttk.Button(setup, text="Choose file…", command=self.choose_request)
+        choose.grid(row=3, column=1, sticky="ew", padx=(0, 8))
+        self.controls.extend((self.request_entry, choose))
+        owner = ttk.Menubutton(setup, text="My requests")
+        menu = tk.Menu(owner, tearoff=False)
+        menu.add_command(label="Create public request…", command=self.create_request)
+        menu.add_command(label="Recover returned receipt…", command=self.recover_receipt)
+        owner.configure(menu=menu)
+        owner.grid(row=3, column=2, sticky="ew")
         label(setup, "An empty reward address uses your local testnet wallet.", size=9, color=MUTED).grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(1, 0))
+            row=8, column=0, columnspan=3, sticky="w", pady=(1, 0))
 
         action = tk.Frame(body, bg=BG)
         action.grid(row=2, column=0, sticky="ew", pady=(12, 10))
@@ -272,7 +276,7 @@ class MinerWindow:
             tabs = ttk.Notebook(body)
             tabs.grid(row=4, column=0, sticky="nsew")
             matches = tk.Frame(tabs, bg=BG)
-            tabs.add(matches, text="Personal matches")
+            tabs.add(matches, text="Vanity matches")
             self.marketplace = MarketplacePane(tabs, self)
             tabs.add(self.marketplace, text="Bounty marketplace")
             tabs.bind("<<NotebookTabChanged>>", lambda _: self.marketplace.on_show()
@@ -290,8 +294,10 @@ class MinerWindow:
         self.browse.grid(row=0, column=1, padx=(0, 6))
         self.copy = ttk.Button(bar, text="Copy address", command=self.copy_address)
         self.copy.grid(row=0, column=2, padx=(0, 6))
+        self.copy_receipt = ttk.Button(bar, text="Copy receipt path", command=self.copy_receipt_path)
+        self.copy_receipt.grid(row=0, column=3, padx=(0, 6))
         self.export = ttk.Button(bar, text="Export key", command=self.export_selected)
-        self.export.grid(row=0, column=3)
+        self.export.grid(row=0, column=4)
         table = tk.Frame(matches, bg=FIELD)
         table.grid(row=1, column=0, sticky="nsew")
         table.columnconfigure(0, weight=1)
@@ -307,7 +313,7 @@ class MinerWindow:
         scroll.grid(row=0, column=1, sticky="ns")
         self.results.configure(yscrollcommand=scroll.set)
         self.results.bind("<<TreeviewSelect>>", lambda event: self._results_state())
-        self.empty = label(table, "Saved personal vanity matches appear here.", color=MUTED)
+        self.empty = label(table, "Saved vanity matches appear here.", color=MUTED)
         root.update_idletasks()
         root.minsize(max(620, body.winfo_reqwidth()), body.winfo_reqheight())
         (self.prefix_entry if self.personal_search.get() else self.toggle).focus_set()
@@ -319,11 +325,14 @@ class MinerWindow:
             self.device_entry.state(["disabled"])
         if not self.personal_search.get():
             self.prefix_entry.state(["disabled"])
+            self.request_entry.state(["disabled"])
 
     def _results_state(self):
         selected = self.results.selection()
-        for widget in (self.copy, self.export):
-            widget.state(["!disabled"] if selected else ["disabled"])
+        self.copy.state(["!disabled"] if selected else ["disabled"])
+        friend = selected and Path(selected[0]).parent == self.friend_receipts
+        self.copy_receipt.state(["!disabled"] if friend else ["disabled"])
+        self.export.state(["!disabled"] if selected and not friend else ["disabled"])
         if self.results.get_children():
             self.empty.place_forget()
         else:
@@ -342,7 +351,8 @@ class MinerWindow:
             return
         try:
             options = Options(self.prefix.get(), self.node.get(), self.backend.get(),
-                              self.device.get(), self.recipient.get(), self.personal_search.get()).checked()
+                              self.device.get(), self.recipient.get(), self.personal_search.get(),
+                              self.public_request.get()).checked()
             save_options(self.settings, options)
         except (OSError, ValueError) as exc:
             self._state("Check settings", str(exc), True)
@@ -382,7 +392,7 @@ class MinerWindow:
         if job:
             mode = f"Bounty {job.kind} {job.pattern}"
         elif self.personal_search.get():
-            mode = "Personal vanity search"
+            mode = "Friend’s vanity search" if self.public_request.get() else "Personal vanity search"
         else:
             mode = "Blocks only"
         return f"{mode} · {self.device_name}"
@@ -464,6 +474,58 @@ class MinerWindow:
         if selected:
             self.root.clipboard_clear()
             self.root.clipboard_append(self.results.item(selected[0], "values")[1])
+
+    def copy_receipt_path(self):
+        selected = self.results.selection()
+        if selected:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(Path(selected[0]).resolve()))
+            self.detail.set("Receipt path copied. Send the receipt file to the request owner.")
+
+    def choose_request(self):
+        chosen = filedialog.askopenfilename(parent=self.root, title="Choose your friend’s public request",
+                                            filetypes=[("Public request", "*.json")])
+        if not chosen:
+            return
+        try:
+            read_public_request(chosen)
+        except (OSError, ValueError, TypeError, KeyError):
+            messagebox.showerror("Invalid public request", "Choose the public-request.json sent by the owner.",
+                                 parent=self.root)
+            return
+        self.public_request.set(chosen)
+        self.personal_search.set(True)
+        self._controls()
+        self.prefix_entry.focus_set()
+
+    def create_request(self):
+        parent = filedialog.askdirectory(parent=self.root, title="Choose where to create a private request folder")
+        if not parent:
+            return
+        directory = Path(parent) / ("vanite-request-" + uuid4().hex[:12])
+        try:
+            client.create(directory)
+            public_file = directory / "public-request.json"
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(public_file))
+            messagebox.showinfo("Request created", f"Share only {public_file} and your chosen prefix.\n\n"
+                                "The public file path was copied. Keep the request folder for recovery.", parent=self.root)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Could not create request", str(exc), parent=self.root)
+
+    def recover_receipt(self):
+        folder = filedialog.askdirectory(parent=self.root, title="Select your original private request folder")
+        if not folder:
+            return
+        receipt = filedialog.askopenfilename(parent=self.root, title="Select the receipt returned by your finder",
+                                             filetypes=[("Vanity receipt", "*.json")])
+        if not receipt:
+            return
+        try:
+            path = export_key(Path(folder), Path(receipt))
+            messagebox.showinfo("Vanity key recovered", f"Your verified private key was saved to\n\n{path}", parent=self.root)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            messagebox.showerror("Could not recover receipt", str(exc), parent=self.root)
 
     def open_receipt(self):
         directory = self.wallet / "receipts"

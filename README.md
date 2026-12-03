@@ -26,6 +26,14 @@ Block-only mining needs no address pattern. The GPU checks both predicates when 
 
 With `--gui`, explicit `--rpc`, `--backend`, `--device` and `--recipient` override saved settings. Use `--prefix HEX` for a personal search or `--bounty ID` to select an open bounty on the chosen node. Review the settings and press **Start mining**.
 
+### Search for a friend
+
+1. **Owner.** Run `vanite-wallet create-request my-request` offline. Send the finder only `my-request/public-request.json` and the prefix you want. Keep the original folder private. It holds your recovery key.
+2. **Finder.** Run `vanite-miner --prefix cafe --public-request public-request.json`, substituting the owner's prefix and file. The miner keeps searching for blocks with your usual reward address. When it reports a match, send the owner the `receipt-….json` file at the path printed in the `vanity_match` event. Ctrl+C stops the miner.
+3. **Owner.** Run `vanite-wallet recover-receipt my-request receipt-….json` with the actual receipt filename. Your wallet verifies the address and saves its private key inside your original folder. Creation and recovery work offline. This direct search has no bounty or fee.
+
+In the desktop miner, **My requests → Create public request…** creates the owner's folder. The finder uses **Choose file…**, enters the prefix, and starts mining. Under **Vanity matches**, **Copy receipt path** identifies the file to send back. The owner uses **My requests → Recover returned receipt…** to recover the key. Clear the friend request field to search for your own address again.
+
 ## Wallet
 
 ~~~sh

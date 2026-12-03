@@ -28,6 +28,11 @@ def wallet():
     commands = parser.add_subparsers(dest="action", required=True)
     for name in ("address", "status", "resume", "list"):
         commands.add_parser(name)
+    request = commands.add_parser("create-request", help="create an offline split-key vanity request")
+    request.add_argument("request_directory", type=Path, help="new private directory for the owner's request")
+    receipt = commands.add_parser("recover-receipt", help="recover a direct vanity match offline")
+    receipt.add_argument("request_directory", type=Path, help="owner's original request directory")
+    receipt.add_argument("receipt", type=Path, help="match receipt returned by the finder")
     migrate = commands.add_parser("import-v2", help="import a standalone v2 participant wallet offline")
     migrate.add_argument("source", type=Path, help="original wallet directory or genesis-named JSON file")
     migrate.add_argument("--expect-address", help="verify the original 0x-prefixed receiving address")
@@ -46,6 +51,13 @@ def wallet():
         commands.add_parser(name).add_argument("id")
     args = parser.parse_args()
     try:
+        if args.action in ("create-request", "recover-receipt"):
+            from . import keys
+            directory = args.request_directory.expanduser().resolve()
+            if args.action == "create-request":
+                keys.create(directory)
+                return output({"public_request": str(directory / "public-request.json")})
+            return output(keys.recover(directory / "buyer-key.json", args.receipt))
         if args.action == "import-v2":
             from .wallet_import import import_v2
             return output(import_v2(args.source, args.directory, PUBLIC_V2, args.expect_address))
@@ -82,8 +94,13 @@ def miner():
     parser.add_argument("--recipient", help="reward address, defaults to your local wallet")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--bounty", help="search for this bounty while mining")
-    search.add_argument("--prefix", help="search for a personal vanity prefix")
+    search.add_argument("--prefix", help="vanity prefix to search for while mining")
+    parser.add_argument("--public-request", metavar="FILE", help="use a friend's public request with --prefix")
     args = parser.parse_args()
+    if args.public_request is not None and not args.public_request.strip():
+        parser.error("--public-request needs the path to a public request file.")
+    if args.public_request and (args.bounty or (not args.gui and not (args.prefix or "").strip())):
+        parser.error("--public-request needs a direct prefix search. Use --prefix HEX or choose a prefix in the GUI.")
     try:
         from .mining_session import Options, run_session
         if args.gui:
@@ -92,13 +109,16 @@ def miner():
                          if getattr(args, k) is not None}
             if args.prefix is not None or args.bounty is not None:
                 overrides["personal_search"] = bool(args.prefix)
+                overrides["public_request"] = ""
+            if args.public_request:
+                overrides.update(public_request=args.public_request, personal_search=True)
             return launch(None, args.directory, args.rpc, overrides=overrides, bounty_id=args.bounty)
         url = args.rpc or PUBLIC_V2.default_rpc
         target = SearchTarget()
         if args.bounty is not None:
             target.select(BountyMarket(PUBLIC_V2, url, args.directory).searchable_listing(args.bounty))
         options = Options(args.prefix or "", url, args.backend or "cpu", args.device or "0",
-                          args.recipient or "", bool(args.prefix))
+                          args.recipient or "", bool(args.prefix), args.public_request or "")
         run_session(PUBLIC_V2, args.directory, options, threading.Event(),
                     lambda event: print(json.dumps(event), flush=True), target)
     except KeyboardInterrupt:

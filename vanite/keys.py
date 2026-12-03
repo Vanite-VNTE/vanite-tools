@@ -7,6 +7,7 @@ import subprocess
 from tempfile import NamedTemporaryFile
 from cryptography.hazmat.primitives.asymmetric import ec
 from . import protocol as ref
+from . import transport
 
 
 def private_directory(path):
@@ -76,15 +77,40 @@ def reconstruct(secret,offset,claimed_address):
     return final,address
 
 
-def recover(key_file,receipt_file,export_file):
-    buyer=json.loads(Path(key_file).read_text());receipt=json.loads(Path(receipt_file).read_text())
-    if buyer.get('disposable') is not True:raise ValueError('Expected a locally generated testnet key')
-    secret=int(buyer['private_key'],16);offset=int(receipt['offset'],16)
-    final,address=reconstruct(secret,offset,receipt['address'])
-    export_file=Path(export_file)
-    if export_file.parent.resolve()!=Path(key_file).parent.resolve():raise ValueError('export must stay in the private buyer directory')
-    write_private(export_file,f'{final:064x}\n')
-    public={'disposable':True,'address':address,'format':'owner-only raw 32-byte secp256k1 private scalar in hex',
-            'export_file':str(export_file.resolve()),'network_access_required':False}
-    (export_file.parent/'wallet-public.json').write_text(json.dumps(public,indent=2)+'\n')
+def recover(key_file, receipt_file, export_file=None):
+    key_file = Path(key_file)
+    buyer = json.loads(key_file.read_text())
+    with Path(receipt_file).open("rb") as stream:
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise ValueError("Vanity receipt is too large.")
+    receipt = transport.decode(raw)
+    if not isinstance(receipt, dict) or buyer.get("disposable") is not True:
+        raise ValueError("Expected a vanity receipt and a locally generated testnet key.")
+    if "buyer_point" in receipt and receipt["buyer_point"] != buyer["public_key"]:
+        raise ValueError("The receipt belongs to a different public request.")
+    offset = receipt.get("offset")
+    if not isinstance(offset, str) or not re.fullmatch(r"[0-9a-fA-F]{1,64}", offset):
+        raise ValueError("Invalid vanity receipt offset.")
+    final, address = reconstruct(int(buyer["private_key"], 16), int(offset, 16), receipt.get("address"))
+    if "pattern" in receipt and not ref.mask_match(bytes.fromhex(address), receipt["pattern"]):
+        raise ValueError("The receipt address does not match its pattern.")
+    reuse = export_file is None
+    export_file = key_file.with_name(f"vanity-{address}.hex") if reuse else Path(export_file)
+    if export_file.parent.resolve() != key_file.parent.resolve():
+        raise ValueError("Export must stay in the private buyer directory.")
+    try:
+        write_private(export_file, f"{final:064x}\n")
+    except FileExistsError:
+        if not reuse:
+            raise
+        if export_file.read_text(encoding="ascii").strip().lower() != f"{final:064x}":
+            raise ValueError("The existing export differs from the recovered key. It was preserved.")
+    public = {"disposable": True, "address": address, "format": "owner-only raw 32-byte secp256k1 private scalar in hex",
+              "export_file": str(export_file.resolve()), "network_access_required": False}
+    replace_private(export_file.parent / "wallet-public.json", (json.dumps(public, indent=2) + "\n").encode())
     return public
+
+
+def export_receipt_key(wallet, receipt_path):
+    return Path(recover(Path(wallet) / "buyer-key.json", receipt_path)["export_file"])

@@ -58,7 +58,7 @@ def validate_config(config):
     return config
 
 
-def _public_request(path):
+def read_public_request(path):
     path = Path(path)
     if path.name.lower() == "buyer-key.json":
         raise ValueError("miner must receive public-request.json, never buyer-key.json")
@@ -325,7 +325,7 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
     node = SdkMiningNode(config["node_url"], bytes.fromhex(public_chain_id), config["recipient"], request_fn)
     vanity = config.get("vanity", {"mode": "off"})
     mode = vanity.get("mode", "off")
-    buyer = _public_request(vanity["public_request"]) if mode == "local" else None
+    buyer = read_public_request(vanity["public_request"]) if mode == "local" else None
     patterns = vanity.get("patterns", []) if buyer else []
     buyer_stream = _BuyerStream.create(buyer["public_key"]) if buyer else None
     personal_buyer, personal_patterns = buyer, patterns
