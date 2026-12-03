@@ -1,0 +1,12 @@
+target/
+/dist/
+/build/
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+wallet/
+*.owner
+pending-sdk-block.json
+receipt-*.json
+desktop-miner.json

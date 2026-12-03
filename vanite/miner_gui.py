@@ -1,0 +1,518 @@
+"""Desktop miner with optional personal and bounty address searches."""
+from collections import deque
+from dataclasses import asdict, replace
+from heapq import nlargest
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, font, messagebox, ttk
+
+from .protocol import unhex
+from . import keys as client
+from . import protocol as ref
+from . import transport
+from .mining_session import Options, run_session
+from .bounty_market import BountyMarket, SearchTarget
+from .sdk_mining import PUBLIC_V2, SdkMiningNode, SdkNetwork, rpc_hash
+
+
+def save_options(path, options):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(tmp.name)
+    try:
+        with tmp:
+            json.dump(asdict(options), tmp, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def gui_network(manifest=None):
+    if manifest is None:
+        return PUBLIC_V2
+    with Path(manifest).open("rb") as stream:
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise ValueError("Select the network.json manifest for the Vanite testnet.")
+    data = transport.decode(raw)
+    if isinstance(data, dict) and "chain_sha256" in data:
+        unhex(data["chain_sha256"], 32)
+        genesis = rpc_hash(data.get("genesis"))
+        if genesis != PUBLIC_V2.chain_id:
+            raise ValueError("The manifest belongs to a different network.")
+        return PUBLIC_V2
+    raise ValueError("Expected a Vanite network manifest.")
+
+
+def initial_options(directory, network):
+    settings = directory / network.chain_id.hex() / "desktop-miner.json"
+    defaults = Options(node=network.default_rpc, personal_search=False)
+    if settings.is_file():
+        options = Options(**json.loads(settings.read_text(encoding="utf-8"))).checked()
+        return replace(options, node=options.node or defaults.node)
+    return defaults
+
+
+def read_match(path):
+    receipt = transport.decode(path.read_bytes())
+    address = unhex(receipt["address"], 20)
+    if not ref.mask_match(address, receipt["pattern"]):
+        raise ValueError("Address does not match the saved prefix")
+    return path, address.hex(), receipt["pattern"]
+
+
+def recent_matches(receipts, limit=100):
+    def entries():
+        for path in receipts.glob("receipt-*.json"):
+            yield path.stat().st_mtime_ns, path
+    for _, path in nlargest(limit, entries()):
+        try:
+            yield read_match(path)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+
+
+def export_key(wallet, receipt_path):
+    receipt = transport.decode(receipt_path.read_bytes())
+    address = unhex(receipt["address"], 20).hex()
+    export = wallet / f"vanity-{address}.hex"
+    try:
+        client.recover(wallet / "buyer-key.json", receipt_path, export)
+    except FileExistsError:
+        # An earlier export may have succeeded before the app was closed.
+        raw = export.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+            raise ValueError("The existing key file is incomplete. It was preserved.")
+        if ref.address(client.public_from_secret(int(raw, 16))).hex() != address:
+            raise ValueError("The existing key belongs to another address. It was preserved.")
+    return export
+
+
+BG, CARD, FIELD = "#101925", "#1a2938", "#101e2a"
+FG, MUTED, LINE = "#f3f7fa", "#b0c0cb", "#536777"
+ACCENT, INK, WARNING = "#66e5b4", "#092b23", "#ffbb85"
+HISTORY_LIMIT = 100
+
+
+class MinerWindow:
+    def __init__(self, root, network, directory, url=None):
+        self.root = root
+        self.network = network
+        self.directory = Path(directory).expanduser().resolve()
+        chain = self.directory / network.chain_id.hex()
+        self.settings = chain / "desktop-miner.json"
+        self.wallet = chain / "vanity" / "wallet"
+        self.stop = threading.Event()
+        self.search_target = SearchTarget() if isinstance(network, SdkNetwork) else None
+        self.marketplace = None
+        self.events = queue.Queue(maxsize=256)
+        self.thread = None
+        self.closing = False
+        self.started = 0
+        self.samples = deque()
+        self.device_name = ""
+        self.match_count = 0
+        self.candidate_count = 0
+        self.blocks = 0
+        note = "Start mining for block rewards. Personal vanity search is optional."
+        try:
+            options = initial_options(self.directory, network)
+        except (OSError, TypeError, ValueError):
+            options = Options(node=network.default_rpc if isinstance(network, SdkNetwork) else "", personal_search=False)
+            note = "Saved settings could not be read. Check the fields before starting."
+        self.prefix = tk.StringVar(root, options.prefix)
+        self.personal_search = tk.BooleanVar(root, options.personal_search)
+        self.node = tk.StringVar(root, options.node if url is None else url)
+        self.backend = tk.StringVar(root, options.backend.upper())
+        self.device = tk.StringVar(root, options.device)
+        self.recipient = tk.StringVar(root, options.recipient)
+        self.status = tk.StringVar(root, "Idle")
+        self.detail = tk.StringVar(root, note)
+        self.rate = tk.StringVar(root, "0 /s")
+        self.candidates = tk.StringVar(root, "0")
+        self.accepted = tk.StringVar(root, "0")
+        self.found = tk.StringVar(root, "0")
+        self.payout = tk.StringVar(root, "")
+        self.controls = []
+        self._layout()
+        self._controls()
+        try:
+            for path, address, pattern in recent_matches(self.wallet / "receipts", HISTORY_LIMIT):
+                self.results.insert("", "end", iid=str(path), values=(pattern, address))
+        except OSError as exc:
+            self.detail.set(f"Could not load saved matches. {exc}")
+        self._results_state()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(150, self._poll)
+
+    def _layout(self):
+        root = self.root
+        title = "Vanite Miner · Public testnet"
+        root.title(title)
+        root.configure(background=BG)
+        families = set(font.families(root))
+        sans = next((name for name in ("Inter", "Segoe UI", "DejaVu Sans") if name in families), "TkDefaultFont")
+        mono = next((name for name in ("IBM Plex Mono", "Consolas", "DejaVu Sans Mono") if name in families), sans)
+        root.option_add("*Font", (sans, 10))
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", font=(sans, 10), background=BG, foreground=FG)
+        style.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
+                        bordercolor=LINE, lightcolor=FIELD, darkcolor=FIELD, padding=(7, 5))
+        style.configure("TCombobox", fieldbackground=FIELD, foreground=FG, arrowcolor=FG,
+                        background=CARD, bordercolor=LINE, padding=(6, 4))
+        for kind in ("TEntry", "TCombobox"):
+            style.map(kind, bordercolor=[("focus", ACCENT)], foreground=[("disabled", MUTED)],
+                      fieldbackground=[("disabled", CARD), ("readonly", FIELD)])
+        root.option_add("*TCombobox*Listbox.background", FIELD)
+        root.option_add("*TCombobox*Listbox.foreground", FG)
+        style.configure("TCheckbutton", background=CARD, foreground=FG, focuscolor=ACCENT)
+        style.map("TCheckbutton", background=[("active", CARD)], foreground=[("disabled", MUTED)])
+        style.configure("TButton", background=CARD, foreground=FG, bordercolor=LINE,
+                        lightcolor=CARD, darkcolor=CARD, focuscolor=ACCENT, padding=(10, 6))
+        style.map("TButton", background=[("active", "#304555")], foreground=[("disabled", MUTED)])
+        style.configure("Go.TButton", background=ACCENT, foreground=INK, borderwidth=0,
+                        focuscolor=INK, font=(sans, 11, "bold"), padding=(16, 9))
+        style.map("Go.TButton", background=[("disabled", LINE), ("active", "#90f0cc")],
+                  foreground=[("!disabled", INK)])
+        style.configure("Treeview", background=FIELD, fieldbackground=FIELD, foreground=FG,
+                        borderwidth=0, font=(mono, 10), rowheight=27)
+        style.map("Treeview", background=[("selected", "#295449")], foreground=[("selected", FG)])
+        style.configure("Treeview.Heading", background=CARD, foreground=MUTED, relief="flat",
+                        font=(sans, 9, "bold"), padding=(4, 3))
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+        body = tk.Frame(root, bg=BG, padx=22, pady=16)
+        body.grid(sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(4, weight=1)
+
+        def label(parent, text="", *, size=10, color=FG, bold=False, fixed=False, **kw):
+            return tk.Label(parent, text=text, anchor="w", font=(mono if fixed else sans, size,
+                            "bold" if bold else "normal"), bg=parent["bg"], fg=color, **kw)
+
+        header = tk.Frame(body, bg=BG)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        header.columnconfigure(0, weight=1)
+        label(header, title, size=21, bold=True).grid(sticky="w")
+        self.badge = label(header, textvariable=self.status, color=ACCENT, bold=True, padx=12, pady=4)
+        self.badge.configure(bg=CARD)
+        self.badge.grid(row=0, column=1, sticky="e")
+
+        setup = tk.Frame(body, bg=CARD, padx=14, pady=10)
+        setup.grid(row=1, column=0, sticky="ew")
+        setup.columnconfigure(0, weight=3)
+        setup.columnconfigure(1, weight=1)
+        node_label = "Node RPC URL" if isinstance(self.network, SdkNetwork) else "Node URL  ·  blank for automatic"
+        fields = (("Search personal vanity prefix", self.prefix, 0, 0, 1), ("Backend", self.backend, 0, 1, 1),
+                  ("GPU index", self.device, 0, 2, 1), (node_label, self.node, 2, 0, 3),
+                  ("Reward address", self.recipient, 4, 0, 3))
+        for title, var, row, col, span in fields:
+            pad = (0, 8) if col < 2 and span == 1 else 0
+            if var is self.prefix:
+                caption = ttk.Checkbutton(setup, text=title, variable=self.personal_search, command=self._controls)
+                self.controls.append(caption)
+            else:
+                caption = label(setup, title, size=9, color=MUTED, bold=True)
+            caption.grid(row=row, column=col, columnspan=span, sticky="w", pady=(4, 2))
+            if var is self.backend:
+                widget = ttk.Combobox(setup, textvariable=var, values=("GPU", "CPU"), width=7, state="readonly")
+                widget.bind("<<ComboboxSelected>>", lambda event: self._controls())
+            else:
+                widget = ttk.Entry(setup, textvariable=var, width=8 if var is self.device else 20, font=(mono, 10))
+            if var is self.device:
+                self.device_entry = widget
+            if var is self.prefix:
+                self.prefix_entry = widget
+            self.controls.append(widget)
+            widget.grid(row=row + 1, column=col, columnspan=span, sticky="ew", padx=pad, pady=(0, 3))
+        label(setup, "An empty reward address uses your local testnet wallet.", size=9, color=MUTED).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(1, 0))
+
+        action = tk.Frame(body, bg=BG)
+        action.grid(row=2, column=0, sticky="ew", pady=(12, 10))
+        action.columnconfigure(1, weight=1)
+        self.toggle = ttk.Button(action, text="Start mining", style="Go.TButton", command=self.toggle_mining)
+        self.toggle.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 12))
+        self.detail_label = label(action, textvariable=self.detail, justify="left", color=MUTED)
+        self.detail_label.grid(row=0, column=1, sticky="sw")
+        action.bind("<Configure>", lambda e: self.detail_label.config(
+            wraplength=max(140, e.width - self.toggle.winfo_reqwidth() - 18)))
+        label(action, textvariable=self.payout, fixed=True, size=9, color=MUTED).grid(row=1, column=1, sticky="nw")
+
+        metrics = tk.Frame(body, bg=BG)
+        metrics.grid(row=3, column=0, sticky="ew", pady=(0, 12))
+        for i, (name, var) in enumerate((("Candidate rate", self.rate), ("Candidates", self.candidates),
+                                        ("Accepted blocks", self.accepted), ("Vanity matches", self.found))):
+            metrics.columnconfigure(i, weight=1, uniform="metric")
+            tile = tk.Frame(metrics, bg=CARD, padx=10, pady=6)
+            tile.grid(row=0, column=i, sticky="nsew", padx=(0, 2 if i < 3 else 0))
+            label(tile, name, size=9, color=MUTED).pack(anchor="w")
+            label(tile, textvariable=var, size=15, bold=True, fixed=True).pack(anchor="w")
+
+        if self.search_target is not None:
+            from .bounty_market_gui import MarketplacePane
+            tabs = ttk.Notebook(body)
+            tabs.grid(row=4, column=0, sticky="nsew")
+            matches = tk.Frame(tabs, bg=BG)
+            tabs.add(matches, text="Personal matches")
+            self.marketplace = MarketplacePane(tabs, self)
+            tabs.add(self.marketplace, text="Bounty marketplace")
+            tabs.bind("<<NotebookTabChanged>>", lambda _: self.marketplace.on_show()
+                      if tabs.select() == str(self.marketplace) else None)
+        else:
+            matches = tk.Frame(body, bg=BG)
+            matches.grid(row=4, column=0, sticky="nsew")
+        matches.columnconfigure(0, weight=1)
+        matches.rowconfigure(1, weight=1)
+        bar = tk.Frame(matches, bg=BG)
+        bar.grid(row=0, column=0, sticky="ew", pady=(3, 6))
+        bar.columnconfigure(0, weight=1)
+        label(bar, "Saved matches", size=13, bold=True).grid(row=0, column=0, sticky="w")
+        self.browse = ttk.Button(bar, text="Open receipt…", command=self.open_receipt)
+        self.browse.grid(row=0, column=1, padx=(0, 6))
+        self.copy = ttk.Button(bar, text="Copy address", command=self.copy_address)
+        self.copy.grid(row=0, column=2, padx=(0, 6))
+        self.export = ttk.Button(bar, text="Export key", command=self.export_selected)
+        self.export.grid(row=0, column=3)
+        table = tk.Frame(matches, bg=FIELD)
+        table.grid(row=1, column=0, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.results = ttk.Treeview(table, columns=("prefix", "address"), show="headings",
+                                    selectmode="browse", height=4)
+        self.results.heading("prefix", text="Prefix", anchor="w")
+        self.results.heading("address", text="Address", anchor="w")
+        self.results.column("prefix", width=125, minwidth=65, stretch=False)
+        self.results.column("address", width=340, minwidth=300, stretch=True)
+        self.results.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(table, command=self.results.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.results.configure(yscrollcommand=scroll.set)
+        self.results.bind("<<TreeviewSelect>>", lambda event: self._results_state())
+        self.empty = label(table, "Saved personal vanity matches appear here.", color=MUTED)
+        root.update_idletasks()
+        root.minsize(max(620, body.winfo_reqwidth()), body.winfo_reqheight())
+        (self.prefix_entry if self.personal_search.get() else self.toggle).focus_set()
+
+    def _controls(self):
+        for widget in self.controls:
+            widget.state(["disabled"] if self.thread else ["!disabled"])
+        if self.backend.get() == "CPU":
+            self.device_entry.state(["disabled"])
+        if not self.personal_search.get():
+            self.prefix_entry.state(["disabled"])
+
+    def _results_state(self):
+        selected = self.results.selection()
+        for widget in (self.copy, self.export):
+            widget.state(["!disabled"] if selected else ["disabled"])
+        if self.results.get_children():
+            self.empty.place_forget()
+        else:
+            self.empty.place(relx=0.5, rely=0.58, anchor="center")
+
+    def _state(self, status, detail, warn=False):
+        self.status.set(status)
+        self.detail.set(detail)
+        self.badge.configure(fg=WARNING if warn else ACCENT)
+
+    def toggle_mining(self, *, bounty=None):
+        if self.thread:
+            self.stop.set()
+            self.toggle.state(["disabled"])
+            self._state("Stopping", "Finishing the current batch and saving results.")
+            return
+        try:
+            options = Options(self.prefix.get(), self.node.get(), self.backend.get(),
+                              self.device.get(), self.recipient.get(), self.personal_search.get()).checked()
+            save_options(self.settings, options)
+        except (OSError, ValueError) as exc:
+            self._state("Check settings", str(exc), True)
+            return
+        self.personal_search.set(options.personal_search)
+        if self.search_target is not None:
+            self.search_target.select(bounty)
+        self.stop.clear()
+        self.samples.clear()
+        self.started = time.monotonic()
+        self.samples.append((self.started, 0))
+        self.candidate_count = self.match_count = self.blocks = 0
+        for var in (self.candidates, self.accepted, self.found):
+            var.set("0")
+        self.device_name = ""
+        self.rate.set("0 /s")
+        self.payout.set("")
+        self._state("Connecting", "Checking the node’s testnet identity and sync status.")
+        self.toggle.configure(text="Stop mining")
+        self.thread = threading.Thread(target=self._work, args=(options,), name="vanity-miner")
+        self._controls()
+        self.thread.start()
+
+    def _work(self, options):
+        try:
+            stats = run_session(self.network, self.directory, options, self.stop, self.events.put, self.search_target)
+            self.events.put({"event": "finished", "stats": stats})
+        except Exception as exc:
+            self.events.put({"event": "finished", "error": str(exc)})
+
+    def _mining_detail(self):
+        job = self.search_target.get() if self.search_target else None
+        if job:
+            mode = f"Bounty {job.kind} {job.pattern}"
+        elif self.personal_search.get():
+            mode = "Personal vanity search"
+        else:
+            mode = "Blocks only"
+        return f"{mode} · {self.device_name}"
+
+    def _event(self, event):
+        kind = event["event"]
+        stopping = self.stop.is_set()
+        if kind in ("bounty_match", "bounty_unavailable", "search_changed"):
+            self.marketplace.mining_event(event)
+        elif kind == "vanity_match":
+            path = event["receipt"]
+            if not self.results.exists(path):
+                self.results.insert("", 0, iid=path, values=(event["pattern"], event["address"]))
+                rows = self.results.get_children()
+                if len(rows) > HISTORY_LIMIT:
+                    self.results.delete(rows[-1])
+                if not self.results.selection():
+                    self.results.selection_set(path)
+                self._results_state()
+            self.match_count += 1
+            self.found.set(f"{self.match_count:,}")
+        elif kind == "connected":
+            self.payout.set("Reward  0x" + event["recipient"])
+            if not stopping:
+                self._state("Starting", f"Connected to {event['node']}. Starting the worker.")
+        elif kind == "worker_ready":
+            self.device_name = event["metadata"].get("device", self.backend.get())
+            if not stopping:
+                self._state("Mining", self._mining_detail())
+        elif kind == "mining_retry" and not stopping:
+            hint = " Check the GPU index or try CPU." if not self.device_name and self.backend.get() == "GPU" else ""
+            self._state("Retrying", f"{event['error']} · Retrying in {event['retry_seconds']}s.{hint}", True)
+        elif kind in ("mining_batch", "finished"):
+            stats = event if kind == "mining_batch" else event.get("stats")
+            if stats:
+                self.candidate_count = stats["candidates"]
+                self.blocks = stats["blocks_accepted"]
+                self.match_count = stats["vanity_deliveries"]
+                self.candidates.set(f"{self.candidate_count:,}")
+                self.accepted.set(f"{self.blocks:,}")
+                self.found.set(f"{self.match_count:,}")
+            if kind == "finished":
+                self.thread.join()
+                self.thread = None
+                self.rate.set("0 /s")
+                self.toggle.configure(text="Start mining")
+                self.toggle.state(["!disabled"])
+                self._controls()
+                if "error" in event:
+                    self._state("Stopped", event["error"], True)
+                else:
+                    self._state("Stopped", "Mining stopped.")
+            elif not stopping:
+                self._state("Mining", self._mining_detail())
+
+    def _poll(self):
+        for _ in range(256):
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            self._event(event)
+        if self.closing and self.thread is None and not (self.marketplace and self.marketplace.busy):
+            self.root.destroy()
+            return
+        if self.thread:
+            now = time.monotonic()
+            self.samples.append((now, self.candidate_count))
+            while len(self.samples) > 2 and self.samples[1][0] <= now - 5:
+                self.samples.popleft()
+            start, count = self.samples[0]
+            rate = (self.candidate_count - count) / max(0.001, now - start)
+            scale, unit = (1e6, "M") if rate >= 1e6 else (1e3, "k") if rate >= 1e3 else (1, "")
+            self.rate.set(f"{rate / scale:.1f}{unit} /s" if unit else f"{rate:.0f} /s")
+        self.root.after(150, self._poll)
+
+    def copy_address(self):
+        selected = self.results.selection()
+        if selected:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.results.item(selected[0], "values")[1])
+
+    def open_receipt(self):
+        directory = self.wallet / "receipts"
+        chosen = filedialog.askopenfilename(parent=self.root, initialdir=directory if directory.is_dir() else self.directory,
+                                            title="Open a saved vanity match",
+                                            filetypes=[("Vanity receipt", "receipt-*.json")])
+        if not chosen:
+            return
+        try:
+            path, address, pattern = read_match(Path(chosen))
+            if not self.results.exists(str(path)):
+                self.results.insert("", 0, iid=str(path), values=(pattern, address))
+            self.results.selection_set(str(path))
+            self.results.see(str(path))
+            self._results_state()
+        except (OSError, ValueError, TypeError, KeyError):
+            messagebox.showerror("Could not open receipt", "Choose a valid vanity match receipt.", parent=self.root)
+
+    def export_selected(self):
+        selected = self.results.selection()
+        if not selected:
+            return
+        try:
+            receipt = Path(selected[0]).resolve()
+            wallet = self.wallet
+            if receipt.is_relative_to(self.directory):
+                parts = receipt.relative_to(self.directory).parts
+                if len(parts) == 5 and re.fullmatch(r"[0-9a-f]{64}", parts[0]) and parts[1:4] == ("vanity", "wallet", "receipts"):
+                    wallet = receipt.parent.parent
+            path = export_key(wallet, receipt)
+            if messagebox.askyesno("Vanity key saved", f"The private key is saved at\n\n{path}\n\nOpen its folder?",
+                                   parent=self.root):
+                if os.name == "nt":
+                    os.startfile(path.parent)
+                else:
+                    subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path.parent)])
+        except (OSError, ValueError, TypeError, KeyError):
+            messagebox.showerror("Could not export key", "Check that this receipt belongs to the local vanity wallet "
+                                 "and that its key file and export directory are accessible.", parent=self.root)
+
+    def close(self):
+        if self.marketplace:
+            self.marketplace.shutdown()
+        if self.thread or (self.marketplace and self.marketplace.busy):
+            self.closing = True
+            if self.thread and not self.stop.is_set():
+                self.toggle_mining()
+        else:
+            self.root.destroy()
+
+
+def launch(manifest, directory, url=None):
+    root = tk.Tk()
+    try:
+        network = gui_network(manifest)
+    except (OSError, ValueError) as exc:
+        root.withdraw()
+        messagebox.showerror("Vanite Miner", str(exc), parent=root)
+        root.destroy()
+        return
+    MinerWindow(root, network, directory, url)
+    root.mainloop()

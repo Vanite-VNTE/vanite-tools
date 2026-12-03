@@ -1,0 +1,92 @@
+"""CPU and OpenCL session setup shared by the CLI and desktop miner."""
+from dataclasses import dataclass
+import os
+import re
+import subprocess
+
+from . import mining, settings, transport
+from .bounty_market import BountyMarket
+from .sdk_mining import SdkMiningNode
+
+
+@dataclass(frozen=True)
+class Options:
+    prefix: str = "c0ffee"
+    node: str = ""
+    backend: str = "gpu"
+    device: str = "0"
+    recipient: str = ""
+    personal_search: bool = False
+
+    def checked(self):
+        if type(self.personal_search) is not bool or not all(isinstance(value, str) for value in (
+                self.prefix, self.node, self.backend, self.device, self.recipient)):
+            raise ValueError("Invalid miner settings")
+        search = self.personal_search and bool(self.prefix.strip())
+        prefix = self.prefix.strip().lower().removeprefix("0x")
+        if search and not re.fullmatch(r"[a-f0-9?]{1,40}", prefix):
+            raise ValueError("Enter a prefix of 1–40 hex digits. A ? matches any one digit.")
+        node = self.node.strip()
+        if node:
+            node = transport.public_origin(node)
+        backend = self.backend.lower()
+        device = self.device.strip()
+        if backend not in ("cpu", "gpu"):
+            raise ValueError("Choose GPU or CPU")
+        if backend == "gpu" and not re.fullmatch(r"[0-9]{1,5}", device):
+            raise ValueError("Enter an OpenCL GPU index, starting at 0")
+        recipient = self.recipient.strip().lower().removeprefix("0x")
+        if self.recipient.strip() and not re.fullmatch(r"[0-9a-f]{40}", recipient):
+            raise ValueError("The reward address must contain 40 hex digits")
+        return Options(prefix, node, backend, device, recipient, search)
+
+
+def gpu_work_sizes(device, prefix):
+    # A full row lets the native worker carry its curve state into the next batch.
+    # Its buffers use 156 bytes/lane, with the largest single buffer at 32 bytes/lane.
+    fixed_digits = len(prefix) - prefix.count("?")
+    batch_limit = min(1 << 24, 8 * 16 ** fixed_digits) if prefix else 1 << 24
+    lane_limit = min(1 << 22, batch_limit, device["global_memory"] // (8 * 160),
+                     device["max_allocation"] // 32)
+    if lane_limit < 1:
+        raise ValueError("The selected GPU has insufficient OpenCL memory")
+    lanes = 1 << (lane_limit.bit_length() - 1)
+    return {"lanes": lanes, "batch_count": min(4 * lanes, batch_limit), "max_batch_count": batch_limit}
+
+
+def run_session(network, directory, options, stop, report, search_target=None):
+    options = options.checked()
+    url = options.node or network.default_rpc
+    SdkMiningNode(url, network.chain_id).ready()
+    if stop.is_set():
+        return
+    cfg = settings.mining_config(network, directory, url, options.backend,
+                               options.device if options.backend == "gpu" else None, options.recipient)
+    if options.backend == "gpu":
+        result = subprocess.run([cfg["worker"], "list-devices"], capture_output=True, timeout=15,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            raise ValueError("Could not list OpenCL GPUs. Check the graphics driver or choose CPU.")
+        devices = transport.decode(result.stdout)["devices"]
+        selected = next((item for item in devices if item["index"] == int(options.device)), None)
+        if selected is None:
+            raise ValueError("GPU index is outside the OpenCL device list. Choose an available index or CPU.")
+        bounty = search_target.get() if search_target else None
+        cfg.update(gpu_work_sizes(selected, options.prefix if options.personal_search else ""))
+        if bounty:
+            initial = gpu_work_sizes(selected, bounty.mask)
+            # Keep enough lanes for the configured mining mode when the bounty finishes.
+            cfg["lanes"] = max(cfg["lanes"], initial["lanes"])
+            cfg["batch_count"] = initial["batch_count"]
+        if stop.is_set():
+            return
+    if options.personal_search:
+        _, buyer_key = settings.local_wallet(directory / network.chain_id.hex() / "vanity")
+        cfg.update(spool_dir=cfg["output_dir"], output_dir=str(buyer_key.parent / "receipts"),
+                   vanity={"mode": "local", "patterns": [options.prefix],
+                           "public_request": str(buyer_key.with_name("public-request.json"))})
+    report({"event": "connected", "node": url, "recipient": cfg["recipient"]})
+    return mining.run(cfg, stop_event=stop, logger=report, search_target=search_target,
+                      bounty_market=BountyMarket(network, url, directory) if search_target else None)
+
+

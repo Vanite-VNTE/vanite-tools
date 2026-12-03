@@ -1,0 +1,1 @@
+"""Vanite testnet reference applications."""

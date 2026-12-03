@@ -1,0 +1,321 @@
+"""Tk controls for on-chain bounty discovery and the miner's local claim wallet."""
+import queue
+import re
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+
+from . import settings, transport
+from .bounty_market import Bounty, BountyMarket, MIN_SEARCH_BLOCKS, coins
+
+
+class MarketplacePane(ttk.Frame):
+    def __init__(self, parent, window):
+        super().__init__(parent, padding=(6, 4))
+        self.window = window
+        self.head = self.cursor = None
+        self.jobs = {}
+        self.address = ""
+        self.busy = set()
+        self.replies = queue.Queue()
+        self.cancel = threading.Event()
+        self.loaded = False
+        self.follow_head = False
+        self.last_read = 0
+        self.last_url = None
+        self.summary = tk.StringVar(self, "Open the marketplace to read on-chain bounties.")
+        self.activity = tk.StringVar(self, "")
+        self.wallet_status = tk.StringVar(self, "")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        bar = ttk.Frame(self)
+        bar.grid(sticky="ew")
+        self.refresh_button = ttk.Button(bar, text="Refresh", command=self.refresh)
+        self.refresh_button.pack(side="left")
+        self.more = ttk.Button(bar, text="Next page", command=lambda: self.refresh(more=True))
+        self.more.pack(side="left")
+        ttk.Button(bar, text="My bounties", command=lambda: self.refresh(mine=True)).pack(side="left")
+        ttk.Button(bar, text="Find ID…", command=self.lookup).pack(side="left")
+        ttk.Button(bar, text="Post bounty…", command=self.post).pack(side="right")
+
+        listing = ttk.Frame(self)
+        listing.grid(row=1, column=0, sticky="nsew", pady=(5, 0))
+        listing.columnconfigure(0, weight=1)
+        listing.rowconfigure(0, weight=1)
+        columns = ("kind", "pattern", "amount", "refund", "status")
+        self.table = ttk.Treeview(listing, columns=columns, show="headings", selectmode="browse", height=4)
+        for name, title, width in zip(columns, ("Match", "Pattern", "Test coins", "Refund block", "Status"),
+                                      (62, 150, 82, 90, 76)):
+            self.table.heading(name, text=title, anchor="w")
+            self.table.column(name, width=width, minwidth=55, anchor="w", stretch=name in ("pattern", "status"))
+        self.table.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(listing, command=self.table.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.table.configure(yscrollcommand=scroll.set)
+        buttons = ttk.Frame(self)
+        buttons.grid(row=2, column=0, sticky="ew", pady=(5, 2))
+        for text, fn in (("Search selected", self.search), ("Stop bounty search", self.stop_search),
+                         ("Claim match…", self.claim), ("Recover key", self.recover), ("Copy ID", self.copy_id)):
+            ttk.Button(buttons, text=text, command=fn).pack(side="left")
+        for row, var in ((3, self.summary), (4, self.activity), (5, self.wallet_status)):
+            ttk.Label(self, textvariable=var, wraplength=600).grid(row=row, column=0, sticky="w")
+        wallet_bar = ttk.Frame(self)
+        wallet_bar.grid(row=6, column=0, sticky="w")
+        ttk.Button(wallet_bar, text="Copy finder address", command=self.copy_wallet).pack(side="left")
+        ttk.Button(wallet_bar, text="Resume transaction", command=lambda: self.transact("resume")).pack(side="left")
+        ttk.Button(wallet_bar, text="Forget pending…", command=lambda: self.transact("inspect_pending")).pack(side="left")
+        self.more.state(["disabled"])
+        self.after(120, self._poll)
+        self.after(15000, self._refresh_visible)
+
+    def market(self):
+        url = self.window.node.get().strip() or self.window.network.default_rpc
+        return BountyMarket(self.window.network, transport.public_origin(url), self.window.directory)
+
+    def on_show(self):
+        if not self.loaded or self.last_url != self.window.node.get() or (self.follow_head and time.monotonic() - self.last_read >= 15):
+            self.refresh()
+
+    def _refresh_visible(self):
+        if self.cancel.is_set():
+            return
+        if self.winfo_ismapped() and self.follow_head:
+            self.refresh()
+        self.after(15000, self._refresh_visible)
+
+    def run_task(self, kind, work, success):
+        if kind in self.busy or self.cancel.is_set():
+            return False
+        self.busy.add(kind)
+        def run():
+            try:
+                value = work()
+            except Exception as exc:
+                self.replies.put((kind, None, str(exc), success))
+            else:
+                self.replies.put((kind, value, None, success))
+        threading.Thread(target=run, name="market-" + kind, daemon=True).start()
+        return True
+
+    def _poll(self):
+        while not self.replies.empty():
+            kind, value, error, callback = self.replies.get_nowait()
+            self.busy.discard(kind)
+            if self.cancel.is_set():
+                continue
+            if error:
+                (self.wallet_status if kind == "wallet" else self.summary).set(error)
+            else:
+                callback(value)
+        if not self.cancel.is_set() or self.busy:
+            self.after(120, self._poll)
+
+    def shutdown(self):
+        self.cancel.set()
+
+    def refresh(self, more=False, mine=False, ident=None):
+        if "read" in self.busy or (more and not self.cursor):
+            return
+        try:
+            market = self.market()
+        except ValueError as exc:
+            self.summary.set(str(exc))
+            return
+        old_head, old_cursor = self.head, self.cursor
+        self.last_url = self.window.node.get()
+        self.summary.set("Reading bounties from the selected chain…")
+        def read():
+            if mine or ident:
+                head = market.node.tip()
+                ids = [ident] if ident else market.local_ids()
+                jobs = []
+                for key in ids:
+                    record = market.node.rpc("vanity_bounty", key, head["hash"])
+                    if record is not None:
+                        jobs.append(Bounty.from_record(key, record))
+                cursor = None
+            else:
+                head, jobs, cursor = market.page(old_head if more else None, old_cursor if more else None)
+            address, _ = settings.local_wallet(self.window.directory)
+            balance = market.node.rpc("vanity_account", "0x" + address, head["hash"])
+            return head, jobs, cursor, address, balance["free"]
+        def display(result):
+            head, jobs, cursor, address, free = result
+            selected = self.table.selection()
+            self.head, self.cursor, self.address = head, cursor, "0x" + address
+            self.loaded, self.follow_head, self.last_read = True, not (more or mine or ident), time.monotonic()
+            self.table.delete(*self.table.get_children())
+            self.jobs = {j.ident: j for j in jobs}
+            for j in jobs:
+                status = j.status.capitalize()
+                if j.status == "open":
+                    if not j.searchable(head["height"]):
+                        status = "Closing"
+                    elif market.match_file(j.ident).is_file():
+                        status = "Match saved"
+                self.table.insert("", "end", iid=j.ident, values=(j.kind, j.pattern, coins(j.amount), j.refund, status))
+            if selected and selected[0] in self.jobs:
+                self.table.selection_set(selected[0])
+            elif len(jobs) == 1:
+                self.table.selection_set(jobs[0].ident)
+            self.more.state(["!disabled"] if cursor else ["disabled"])
+            count = ("1 listing" if len(jobs) == 1 else f"{len(jobs)} listings") if jobs else "No bounties in this view"
+            self.summary.set(f"{count} at block {head['height']:,}. Finder balance {coins(free)} test VNTE.")
+        self.run_task("read", read, display)
+
+    def selected(self):
+        selection = self.table.selection()
+        if not selection:
+            self.activity.set("Select a bounty in the list first.")
+            return None
+        return self.jobs[selection[0]]
+
+    def lookup(self):
+        ident = simpledialog.askstring("Find bounty", "Full 0x bounty ID", parent=self)
+        if ident:
+            from .sdk_mining import rpc_hash
+            try:
+                self.refresh(ident="0x" + rpc_hash(ident.strip()).hex())
+            except ValueError as exc:
+                self.summary.set(str(exc))
+
+    def copy_id(self):
+        job = self.selected()
+        if job:
+            self.clipboard_clear()
+            self.clipboard_append(job.ident)
+
+    def copy_wallet(self):
+        if self.address:
+            self.clipboard_clear()
+            self.clipboard_append(self.address)
+            self.wallet_status.set("Local finder and buyer address copied.")
+
+    def search(self):
+        job = self.selected()
+        if not job:
+            return
+        if not job.searchable(self.head["height"]):
+            self.activity.set(f"Choose an open bounty with at least {MIN_SEARCH_BLOCKS} blocks before refund.")
+            return
+        try:
+            saved = self.market().match_file(job.ident).is_file()
+        except ValueError as exc:
+            self.activity.set(str(exc))
+            return
+        if saved:
+            self.activity.set("A match is already saved. Choose Claim match to reserve it.")
+            return
+        self.activity.set(f"Selected {job.kind} {job.pattern} for {coins(job.amount)} test VNTE.")
+        if self.window.thread:
+            self.window.search_target.select(job)
+        else:
+            self.window.toggle_mining(bounty=job)
+
+    def stop_search(self):
+        self.window.search_target.select(None)
+        if self.window.personal_search.get() and self.window.prefix.get().strip():
+            self.activity.set("Personal vanity search selected.")
+        else:
+            self.activity.set("Block mining only selected.")
+
+    def mining_event(self, event):
+        if event["event"] == "bounty_match":
+            self.activity.set(f"Match saved for {event['id'][:14]}…. Select it and choose Claim match. Block mining continues.")
+            self.refresh(ident=event["id"])
+        elif event["event"] == "bounty_unavailable":
+            self.activity.set("The bounty changed or has too little time left. Block mining continues.")
+            self.refresh()
+        elif event.get("id"):
+            job = self.window.search_target.get()
+            if job:
+                self.activity.set(f"Mining blocks and searching the {job.kind} {job.pattern}.")
+
+    def transact(self, action, **fields):
+        if "wallet" in self.busy:
+            self.wallet_status.set("A wallet action is already in progress.")
+            return
+        try:
+            market = self.market()
+        except ValueError as exc:
+            self.wallet_status.set(str(exc))
+            return
+        self.wallet_status.set("Waiting for the selected chain. Mining can continue.")
+        def done(result):
+            if action == "inspect_pending":
+                transaction = result["transaction"]
+                if messagebox.askokcancel("Forget pending transaction", f"Stop retrying transaction\n{transaction}?\n\n"
+                        "A previously broadcast transaction may still be included. Your saved bounty keys stay in the wallet.", parent=self):
+                    self.transact("forget", transaction=transaction)
+                else:
+                    self.wallet_status.set("The pending transaction is available to resume.")
+                return
+            if action == "forget":
+                self.wallet_status.set("The local retry was cleared.")
+            elif action == "recover":
+                self.wallet_status.set(f"Buyer key saved to {result['saved']}")
+            elif action == "resume":
+                self.wallet_status.set("Pending transaction confirmed. Select your bounty to continue.")
+            else:
+                self.wallet_status.set(f"Bounty {result['id'][:16]}… is {result['state']['status']}.")
+            self.refresh(ident=result.get("id") or fields.get("ident"))
+        self.run_task("wallet", lambda: market.transact(action, cancel=self.cancel, **fields), done)
+
+    def claim(self):
+        job = self.selected()
+        if not job:
+            return
+        try:
+            saved = self.market().match_file(job.ident).is_file()
+        except ValueError as exc:
+            self.wallet_status.set(str(exc))
+            return
+        if not saved:
+            self.wallet_status.set("Search this bounty with the miner to save a match first.")
+            return
+        if job.status not in ("open", "reserved"):
+            self.wallet_status.set(f"This bounty is {job.status}.")
+            return
+        if messagebox.askokcancel("Claim bounty", f"Claim {coins(job.amount)} test VNTE for {job.kind} {job.pattern}?\n\n"
+                f"Finder wallet  {self.address}\nReservation and delivery cost one test VNTE each. "
+                "Delivery waits for three confirmations and time before refund.", parent=self):
+            self.transact("claim", ident=job.ident)
+
+    def recover(self):
+        job = self.selected()
+        if job:
+            self.transact("recover", ident=job.ident)
+
+    def post(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Post a bounty")
+        dialog.transient(self.winfo_toplevel())
+        dialog.grab_set()
+        form = ttk.Frame(dialog, padding=14)
+        form.pack(fill="both", expand=True)
+        kind, pattern, amount, lifetime = [tk.StringVar(dialog, s) for s in ("prefix", "", "", "72")]
+        message = tk.StringVar(dialog, "Posting locks the reward and pays a one-test-coin fee from your local wallet.")
+        for i, (name, var) in enumerate((("Match type", kind), ("Hex pattern", pattern), ("Reward in test VNTE", amount),
+                                         ("Lifetime in blocks", lifetime))):
+            ttk.Label(form, text=name).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
+            widget = ttk.Combobox(form, textvariable=var, values=("prefix", "suffix"), state="readonly") if i == 0 else ttk.Entry(form, textvariable=var)
+            widget.grid(row=i, column=1, sticky="ew")
+            if i == 1:
+                widget.focus_set()
+        ttk.Label(form, textvariable=message, wraplength=350).grid(row=4, columnspan=2, sticky="w", pady=8)
+        def submit():
+            from chain.localnet.wallet import parse_coins
+            try:
+                value = pattern.get().strip().lower()
+                count = int(lifetime.get())
+                if not re.fullmatch("[0-9a-f]{1,40}", value):
+                    raise ValueError("Enter 1–40 hexadecimal digits for the prefix or suffix.")
+                if not MIN_SEARCH_BLOCKS <= count <= 1440 or parse_coins(amount.get().strip(), 8) <= 0:
+                    raise ValueError(f"Enter a positive reward and {MIN_SEARCH_BLOCKS}–1440 blocks to allow time for delivery.")
+            except ValueError as exc:
+                message.set(str(exc))
+                return
+            self.transact("post", kind=kind.get(), pattern=value, amount=amount.get().strip(), lifetime=count)
+            dialog.destroy()
+        ttk.Button(form, text="Post and lock reward", command=submit).grid(row=5, column=1, sticky="e")
