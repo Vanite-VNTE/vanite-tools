@@ -3,6 +3,9 @@ import math
 from datetime import datetime, timezone
 from html import escape
 from urllib.parse import quote
+from vanite.sdk_mining import PUBLIC_V3, V3_NETWORK
+
+NETWORK_LABEL = "Public testnet v3" if V3_NETWORK == PUBLIC_V3 else "Local testnet v3"
 
 
 def e(value):
@@ -75,15 +78,15 @@ def layout(title, body, selected="", meta=None, live=False, query=""):
     status_css = "online" if status == "Live" else "pending"
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#091a29">
-<meta name="description" content="Explore blocks, transactions, VNTE addresses and vanity bounties on the Vanite public testnet.">
+<meta name="description" content="Explore blocks, transactions, VNTE addresses and vanity bounties on Vanite {NETWORK_LABEL.lower()}.">
 <link rel="icon" href="/assets/vanite.png"><link rel="stylesheet" href="/assets/explorer.css"><script defer src="/assets/explorer.js"></script>
 <title>{e(title)} · Vanite Explorer</title></head><body><a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap mast"><a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Vanite <span class="brand-sub">Explorer</span></a>
-<nav aria-label="Main navigation">{nav}</nav><span class="net-tag">Public testnet</span></div></header>
+<nav aria-label="Main navigation">{nav}</nav><span class="net-tag">{NETWORK_LABEL}</span></div></header>
 <main id="main" class="wrap"><div class="heading"><h1>{e(title)}</h1>
 <form action="/search" role="search"><label for="q">Search the chain</label><div class="search"><input id="q" name="q" type="search" placeholder="Block, transaction, address or bounty" value="{e(query)}" required maxlength="80" spellcheck="false" autocomplete="off"><button>Search</button></div></form></div>
 <div id="content"{' data-live="true"' if live else ''}>{body}</div></main>
-<footer><div class="wrap foot"><span>Vanite <b>/</b> Public testnet</span><span id="network-state" class="{status_css}">{e(status)}</span>
+<footer><div class="wrap foot"><span>Vanite <b>/</b> {NETWORK_LABEL}</span><span id="network-state" class="{status_css}">{e(status)}</span>
 <a href="https://vanite.org/">Project website</a><a href="https://github.com/Vanite-VNTE/vanite-tools">Source on GitHub</a></div></footer></body></html>'''
 
 
