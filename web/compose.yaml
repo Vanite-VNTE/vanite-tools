@@ -1,0 +1,35 @@
+services:
+  explorer:
+    image: ${EXPLORER_IMAGE:-vanite-explorer:local}
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 384m
+    cpus: 1.0
+    pids_limit: 96
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    environment:
+      VANITE_RPC: ${VANITE_RPC:-http://node:9944}
+    volumes:
+      - index:/var/lib/vanite-explorer
+    networks:
+      node: {}
+      ingress:
+        aliases: [vanite-explorer]
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+volumes:
+  index: {}
+networks:
+  node:
+    external: true
+    name: ${NODE_NETWORK}
+  ingress:
+    external: true
+    name: ${TUNNEL_NETWORK}

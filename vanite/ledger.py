@@ -11,8 +11,8 @@ from threading import Event
 from typing import Callable
 from . import protocol as ref
 from .keys import replace_private
-DOMAIN = b"VanityPoW/bounty-v1/transaction\0"
-TRANSFER_DOMAIN = b"VanityPoW/labchain-v1/transaction\0"
+DOMAIN = ref.BOUNTY_TRANSACTION_DOMAIN
+TRANSFER_DOMAIN = ref.TRANSFER_DOMAIN
 PARTICIPANT_CONFIRMATIONS = 3
 PARTICIPANT_MARGIN = 12
 MIN_SEARCH_BLOCKS = PARTICIPANT_CONFIRMATIONS + PARTICIPANT_MARGIN + 1

@@ -1,0 +1,11 @@
+**
+!vanite/
+!vanite/__init__.py
+!vanite/protocol.py
+!vanite/sdk_mining.py
+!vanite/transport.py
+!web/
+!web/*.py
+!web/requirements.txt
+!web/static/
+!web/static/*

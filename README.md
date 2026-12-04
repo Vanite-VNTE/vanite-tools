@@ -66,6 +66,8 @@ Compare the result with the original receiving address before using `NEW_DIRECTO
 
 ## Explorer
 
+The public web explorer lets you look up blocks, addresses, transactions, and vanity bounties without running a node. [Open the Vanite testnet explorer](https://explorer.vanite.org/)
+
 ~~~sh
 vanite-explorer gui
 vanite-explorer overview
