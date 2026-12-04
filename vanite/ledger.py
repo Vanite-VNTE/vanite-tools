@@ -388,15 +388,18 @@ class Wallet:
         record = self.record(ident, head)
         result = {"id": ident, "height": head["height"], **record}
         result["amount_coins"] = format_coins(record["amount"], self.decimals)
+        job = self.jobs.get(ident, {})
+        if "used_address" in job:
+            result["selected_address"] = job["used_address"]
         if record["state"]["status"] != "paid":
             return result, None
         scalar = int(record["state"]["scalar"], 16)
         point = ref.add(ref.decode(bytes.fromhex(record["buyer"])), ref.multiply(scalar))
         address = ref.address(point)
         result["vanity_address"] = "0x" + address.hex()
-        job = self.jobs.get(ident, {})
         if "used_offset" in job:
             if int(job["used_offset"], 16) != scalar:
+                result["buyer_key_verified"] = False
                 return result, None
             key = job["recovered_key"]
         elif "buyer_secret" in job:
