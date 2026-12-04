@@ -1,6 +1,7 @@
 **
 !vanite/
 !vanite/__init__.py
+!vanite/chain_records.py
 !vanite/protocol.py
 !vanite/sdk_mining.py
 !vanite/transport.py

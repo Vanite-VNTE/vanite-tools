@@ -176,6 +176,8 @@ class BountyMarket:
                 or self.node.rpc("vanity_encodeTransaction", "00") != desktop_sign("encode", None, wire="00")):
             raise ValueError("This runtime uses a different transaction format.")
         address, key_file = settings.local_wallet(self.directory)
+        if fields.get("expected_address", "0x" + address) != "0x" + address:
+            raise ValueError("The selected wallet changed. Review the new receiving address before sending.")
         self.vault.mkdir(mode=0o700, parents=True, exist_ok=True)
         def wallet_rpc(method, *params):
             try:

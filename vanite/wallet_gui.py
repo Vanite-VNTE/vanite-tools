@@ -1,0 +1,451 @@
+"""Desktop account, transfers, activity, and wallet files."""
+from pathlib import Path
+import queue
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from uuid import uuid4
+import webbrowser
+
+from . import settings
+from .bounty_market import BountyMarket, coins
+from .ledger import parse_coins
+from .wallet_activity import account_state, activity_page, pending_transaction
+from .wallet_files import backup_wallet, create_wallet, open_wallet, receiving_address, restore_wallet
+from .wallet_import import import_v2
+
+
+EXPLORER = "https://explorer.vanite.org"
+FEE = 100_000_000
+NODE_RELEASE = "https://github.com/Vanite-VNTE/vanite-node/releases"
+
+
+class WalletPane(ttk.Frame):
+    def __init__(self, parent, window):
+        super().__init__(parent, padding=(0, 14, 0, 0))
+        self.window = window
+        self.root = window.root
+        self.address = tk.StringVar(self)
+        self.spendable = tk.StringVar(self, "—")
+        self.held = tk.StringVar(self, "—")
+        self.connection = tk.StringVar(self, "Checking the local wallet…")
+        self.pending = tk.StringVar(self)
+        self.feedback = tk.StringVar(self)
+        self.activity_note = tk.StringVar(self, "Load activity from your selected node.")
+        self.busy = None
+        self.ready = False
+        self.free = None
+        self.head = None
+        self.activity_head = None
+        self.cursor = None
+        self.last_transfer = None
+        self.replies = queue.Queue()
+        self.cancel = threading.Event()
+        self._layout()
+        self.after(100, self._poll)
+        self.after(12000, self._refresh_visible)
+
+    def _layout(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(5, weight=1)
+        balance = ttk.Frame(self)
+        balance.grid(sticky="ew")
+        for column, title, value in ((0, "Spendable test VNTE", self.spendable),
+                                     (1, "Locked in bounties", self.held)):
+            balance.columnconfigure(column, weight=1, uniform="wallet-balance")
+            tile = ttk.Frame(balance, style="Panel.TFrame", padding=(16, 10))
+            tile.grid(row=0, column=column, sticky="nsew", padx=(0, 8) if column == 0 else 0)
+            ttk.Label(tile, text=title, style="Panel.TLabel").pack(anchor="w")
+            ttk.Label(tile, textvariable=value, style="Balance.TLabel").pack(anchor="w")
+
+        receive = ttk.Frame(self, padding=(0, 12, 0, 0))
+        receive.grid(row=1, column=0, sticky="ew")
+        receive.columnconfigure(0, weight=1)
+        ttk.Label(receive, text="Receiving address").grid(row=0, column=0, sticky="w")
+        ttk.Entry(receive, textvariable=self.address, state="readonly", style="Code.TEntry").grid(
+            row=1, column=0, sticky="ew", padx=(0, 8), pady=(4, 0))
+        self.copy_button = ttk.Button(receive, text="Copy address", command=self.copy_address)
+        self.copy_button.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(4, 0))
+        self.send_button = ttk.Button(receive, text="Send…", style="Go.TButton", command=self.send_dialog)
+        self.send_button.grid(row=1, column=2, sticky="ew", pady=(4, 0))
+
+        actions = ttk.Frame(self, padding=(0, 8, 0, 0))
+        actions.grid(row=2, column=0, sticky="ew")
+        ttk.Button(actions, text="Refresh balance", command=self.refresh).pack(side="left", padx=(0, 8))
+        self.address_explorer = ttk.Button(actions, text="Open in explorer", command=lambda: self.open_address())
+        self.address_explorer.pack(side="left")
+        files = ttk.Menubutton(actions, text="Wallet files")
+        menu = tk.Menu(files, tearoff=False)
+        for text, command in (
+            ("New wallet…", self.new_wallet),
+            ("Open wallet folder…", self.select_wallet),
+            ("Import private key file…", self.import_key),
+            ("Import legacy v2 wallet…", self.import_legacy),
+            ("Back up wallet…", self.backup),
+            ("Restore backup…", self.restore),
+        ):
+            menu.add_command(label=text, command=command)
+        files.configure(menu=menu)
+        files.pack(side="right")
+
+        status = ttk.Frame(self, padding=(0, 8, 0, 0))
+        status.grid(row=3, column=0, sticky="ew")
+        status.columnconfigure(0, weight=1)
+        self._status_label(status, self.connection, 0)
+        self._status_label(status, self.feedback, 1)
+        retry = ttk.Frame(status)
+        retry.grid(row=2, column=0, sticky="ew")
+        self.resume_button = ttk.Button(retry, text="Resume pending", command=lambda: self.transact("resume"))
+        self.resume_button.pack(side="left", padx=(0, 6))
+        self.forget_button = ttk.Button(retry, text="Clear pending…", command=self.forget)
+        self.forget_button.pack(side="left", padx=(0, 6))
+        self.transaction_button = ttk.Button(retry, text="View last submission", command=self.open_last_transfer)
+        self.transaction_button.pack(side="left")
+        self._status_label(status, self.pending, 3)
+
+        header = ttk.Frame(self, padding=(0, 10, 0, 4))
+        header.grid(row=4, column=0, sticky="ew")
+        ttk.Label(header, text="Account activity", style="Section.TLabel").pack(side="left")
+        self.recent_button = ttk.Button(header, text="Load recent", command=self.load_activity)
+        self.recent_button.pack(side="right")
+        self.older_button = ttk.Button(header, text="Older blocks", command=lambda: self.load_activity(older=True))
+        self.older_button.pack(side="right", padx=6)
+        self.item_button = ttk.Button(header, text="Open selected", command=self.open_activity)
+        self.item_button.pack(side="right")
+
+        listing = ttk.Frame(self)
+        listing.grid(row=5, column=0, sticky="nsew")
+        listing.columnconfigure(0, weight=1)
+        listing.rowconfigure(0, weight=1)
+        columns = ("height", "type", "amount", "id")
+        self.table = ttk.Treeview(listing, columns=columns, show="headings", selectmode="browse", height=4)
+        for col, title, width in zip(columns, ("Block", "Activity", "Test VNTE", "Transaction or block"), (66, 145, 100, 190)):
+            self.table.heading(col, text=title, anchor="w")
+            self.table.column(col, width=width, minwidth=55, anchor="w", stretch=col in ("type", "id"))
+        self.table.grid(sticky="nsew")
+        scroll = ttk.Scrollbar(listing, command=self.table.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.bind("<<TreeviewSelect>>", lambda _: self._controls())
+        self.table.bind("<Double-1>", lambda _: self.open_activity())
+        ttk.Label(self, textvariable=self.activity_note).grid(row=6, column=0, sticky="w", pady=(5, 0))
+        self._controls()
+
+    @staticmethod
+    def _status_label(parent, variable, row):
+        label = ttk.Label(parent, textvariable=variable, justify="left")
+        label.grid(row=row, column=0, sticky="ew", pady=(3, 1))
+        label.bind("<Configure>", lambda event: label.configure(wraplength=max(180, event.width)))
+
+    def _controls(self):
+        idle = not (self.busy or self.cancel.is_set())
+        enabled = {
+            self.copy_button: self.address.get(),
+            self.address_explorer: self.address.get(),
+            self.send_button: idle and self.ready and not self.pending.get(),
+            self.resume_button: idle and self.ready and self.pending.get(),
+            self.forget_button: idle and self.ready and self.pending.get(),
+            self.transaction_button: self.last_transfer,
+            self.recent_button: idle and self.head is not None,
+            self.older_button: idle and self.ready and self.cursor is not None,
+            self.item_button: self.table.selection(),
+        }
+        for button, active in enabled.items():
+            button.state(["!disabled"] if active else ["disabled"])
+
+    def _task(self, name, work, done):
+        if self.busy or self.cancel.is_set():
+            return False
+        self.busy = name
+        self._controls()
+
+        def run():
+            try:
+                value = work()
+            except Exception as exc:
+                self.replies.put((done, None, str(exc) or type(exc).__name__))
+            else:
+                self.replies.put((done, value, None))
+
+        threading.Thread(target=run, name="wallet-" + name, daemon=True).start()
+        return True
+
+    def _poll(self):
+        try:
+            done, value, error = self.replies.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            name, self.busy = self.busy, None
+            if not self.cancel.is_set():
+                if error:
+                    self.feedback.set(error)
+                    if name == "activity":
+                        self.activity_note.set("Reload recent activity from the selected chain.")
+                        self.cursor = None
+                    if name == "transaction":
+                        self.refresh()
+                else:
+                    done(value)
+                self._controls()
+        if self.busy or not self.cancel.is_set():
+            self.after(100, self._poll)
+
+    def _refresh_visible(self):
+        if self.cancel.is_set():
+            return
+        if self.winfo_ismapped():
+            self.refresh()
+        self.after(12000, self._refresh_visible)
+
+    def on_show(self):
+        self.refresh()
+
+    def reset(self):
+        self.address.set("")
+        self.spendable.set("—")
+        self.held.set("—")
+        self.pending.set("")
+        self.head = self.activity_head = self.cursor = self.last_transfer = self.free = None
+        self.ready = False
+        self.table.delete(*self.table.get_children())
+        self.activity_note.set("Load activity from your selected node.")
+        self.refresh()
+
+    def _market(self):
+        return BountyMarket(self.window.network, self.window.node.get(), self.window.directory)
+
+    def refresh(self):
+        directory = self.window.directory
+        network = self.window.network
+        url = self.window.node.get()
+
+        def read():
+            address, _ = settings.local_wallet(directory)
+            address = "0x" + address
+            pending = pending_transaction(directory, network.chain_id)
+            try:
+                node = BountyMarket(network, url, directory).node
+                return address, pending, account_state(node, address), None
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                return address, pending, None, str(exc)
+
+        def display(value):
+            address, pending, state, error = value
+            self.address.set(address)
+            self.pending.set(pending)
+            self.ready = False
+            if error is not None:
+                self.head = self.free = None
+                self.spendable.set("—")
+                self.held.set("—")
+                self.connection.set(f"Node unavailable. Check the node URL and whether Vanite Node is running. {error}")
+                return
+            self.head, health, balance = state
+            self.ready = health.get("isSyncing") is False
+            self.free = balance["free"]
+            self.spendable.set(coins(self.free))
+            self.held.set(coins(balance["held"]))
+            state = "Connected" if self.ready else "Node syncing"
+            self.connection.set(f"{state} · Block {self.head['height']:,} · {health['peers']} peers")
+
+        self._task("balance", read, display)
+
+    def copy_address(self):
+        if self.address.get():
+            self.clipboard_clear()
+            self.clipboard_append(self.address.get())
+            self.feedback.set("Receiving address copied.")
+
+    def open_address(self):
+        if self.address.get():
+            webbrowser.open(EXPLORER + "/address/" + self.address.get())
+
+    def send_dialog(self):
+        if not self.ready or self.busy or self.pending.get():
+            return
+        sender = self.address.get()
+        dialog = tk.Toplevel(self)
+        dialog.title("Send test VNTE")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        form = ttk.Frame(dialog, padding=16)
+        form.pack(fill="both", expand=True)
+        form.columnconfigure(0, weight=1)
+        recipient = tk.StringVar(dialog)
+        amount = tk.StringVar(dialog)
+        note = tk.StringVar(dialog, "The node charges a 1 test VNTE transaction fee.")
+        for row, title, field in ((0, "Recipient address", recipient), (2, "Amount in test VNTE", amount)):
+            ttk.Label(form, text=title).grid(row=row, sticky="w", pady=(0, 4))
+            widget = ttk.Entry(form, textvariable=field, width=48)
+            widget.grid(row=row + 1, sticky="ew", pady=(0, 10))
+            if row == 0:
+                widget.focus_set()
+        ttk.Label(form, textvariable=note, wraplength=390).grid(row=4, sticky="w", pady=(0, 8))
+
+        def confirm():
+            try:
+                destination = receiving_address(recipient.get())
+                atoms = parse_coins(amount.get().strip(), 8)
+                if self.free is None or self.free < atoms + FEE:
+                    raise ValueError("The wallet needs enough spendable test VNTE for the amount and fee.")
+            except ValueError as exc:
+                note.set(str(exc))
+                return
+            if messagebox.askokcancel(
+                "Confirm transfer",
+                f"Send {coins(atoms)} test VNTE to\n{destination}\n\n"
+                f"Network fee   1 test VNTE\nTotal   {coins(atoms + FEE)} test VNTE",
+                parent=dialog,
+            ) and self.transact("send", destination=destination, amount=coins(atoms), expected_address=sender):
+                dialog.destroy()
+
+        buttons = ttk.Frame(form)
+        buttons.grid(row=5, sticky="e")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Review transfer", style="Go.TButton", command=confirm).pack(side="left")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+
+    def transact(self, action, **fields):
+        if self.busy or self.window.market_wallet_busy():
+            self.feedback.set("A wallet operation is already running.")
+            return False
+        market = self._market()
+        self.feedback.set("Waiting for the selected chain. You can keep mining.")
+
+        def done(result):
+            if action == "forget":
+                self.feedback.set("Pending retry cleared.")
+            else:
+                self.last_transfer = result["transaction"]
+                self.feedback.set(f"Included in block {result['height']:,}.")
+            self.refresh()
+
+        return self._task("transaction", lambda: market.transact(action, cancel=self.cancel, **fields), done)
+
+    def forget(self):
+        ident = self.pending.get()
+        if ident and messagebox.askokcancel(
+            "Clear pending retry",
+            f"Clear the local retry for\n{ident}?\n\nA transaction already broadcast can still be included.",
+            parent=self.root,
+        ):
+            self.transact("forget", transaction=ident)
+
+    def open_last_transfer(self):
+        if self.last_transfer:
+            webbrowser.open(EXPLORER + "/tx/" + self.last_transfer)
+
+    def load_activity(self, *, older=False):
+        head = self.activity_head if older else self.head
+        if head is None:
+            return
+        node = self._market().node
+        address = self.address.get()
+        cursor = self.cursor if older else None
+        if older and cursor is None:
+            return
+
+        def display(result):
+            rows, self.cursor = result
+            self.activity_head = head
+            self.table.delete(*self.table.get_children())
+            start = cursor[0] if cursor else head["height"]
+            end = self.cursor[0] + 1 if self.cursor else min(1, start)
+            for height, label, amount, ident, kind in rows:
+                self.table.insert("", "end", iid=f"{kind}/{ident}", values=(
+                    f"{height:,}", label, coins(int(amount)) if amount is not None else "—", ident[:14] + "…"))
+            count = len(rows)
+            self.activity_note.set(f"{count} account events in blocks {end:,}–{start:,}.")
+
+        if self._task("activity", lambda: activity_page(node, address, head, cursor, self.cancel), display):
+            self.activity_note.set("Reading activity from the selected branch…")
+
+    def open_activity(self):
+        selection = self.table.selection()
+        if selection:
+            webbrowser.open(EXPLORER + "/" + selection[0])
+
+    def _can_change_files(self):
+        if self.window.thread or self.busy or self.window.market_busy():
+            self.feedback.set("Stop mining and let the wallet and bounty actions finish first.")
+            return False
+        return True
+
+    def _new_location(self, title):
+        parent = filedialog.askdirectory(parent=self.root, title=title)
+        return Path(parent) / ("vanite-wallet-" + uuid4().hex[:10]) if parent else None
+
+    def _activate(self, directory, address):
+        self.window.select_wallet(directory)
+        self.feedback.set(f"Opened wallet {address}.")
+
+    def select_wallet(self):
+        if self._can_change_files():
+            folder = filedialog.askdirectory(parent=self.root, title="Open an existing Vanite wallet folder")
+            if folder:
+                directory = Path(folder)
+                self._task("files", lambda: open_wallet(directory), lambda address: self._activate(directory, address))
+
+    def new_wallet(self):
+        if self._can_change_files():
+            directory = self._new_location("Choose where to create the wallet folder")
+            if directory is not None:
+                self._task("files", lambda: create_wallet(directory), lambda address: self._activate(directory, address))
+
+    def import_key(self):
+        if self._can_change_files():
+            source = filedialog.askopenfilename(parent=self.root, title="Open a private Vanite key file",
+                                               filetypes=[("Vanite key", "*.json *.hex"), ("All files", "*")])
+            if source:
+                directory = self._new_location("Choose where to create the imported wallet")
+                if directory is not None:
+                    self._task("files", lambda: create_wallet(directory, key_file=source),
+                               lambda address: self._activate(directory, address))
+
+    def import_legacy(self):
+        if self._can_change_files():
+            source = filedialog.askopenfilename(parent=self.root, title="Choose the genesis-named v2 wallet",
+                                               filetypes=[("Legacy v2 wallet", "0x*.json")])
+            if source:
+                directory = self._new_location("Choose where to create the imported v2 wallet")
+                if directory is not None:
+                    self._task("files", lambda: import_v2(source, directory, self.window.network),
+                               lambda result: self._activate(directory, result["address"]))
+
+    def backup(self):
+        if not self._can_change_files():
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save an encrypted wallet backup",
+                                            initialfile="vanite-wallet.vnte-backup", defaultextension=".vnte-backup",
+                                            filetypes=[("Vanite wallet backup", "*.vnte-backup")])
+        if not path:
+            return
+        first = simpledialog.askstring("Backup password", "Enter a password of at least 12 characters.", show="*", parent=self.root)
+        if first is None:
+            return
+        repeat = simpledialog.askstring("Confirm backup password", "Re-enter your backup password.", show="*", parent=self.root)
+        if repeat is None:
+            return
+        if first != repeat:
+            self.feedback.set("The backup passwords differ.")
+            return
+        directory, chain = self.window.directory, self.window.network.chain_id.hex()
+        self._task("files", lambda: backup_wallet(directory, chain, path, first),
+                   lambda _: self.feedback.set(f"Encrypted backup saved to {path}"))
+
+    def restore(self):
+        if not self._can_change_files():
+            return
+        source = filedialog.askopenfilename(parent=self.root, title="Open an encrypted wallet backup",
+                                           filetypes=[("Vanite wallet backup", "*.vnte-backup")])
+        if not source:
+            return
+        password = simpledialog.askstring("Backup password", "Enter the backup password.", show="*", parent=self.root)
+        if password is None:
+            return
+        directory = self._new_location("Choose where to restore the wallet folder")
+        if directory is not None:
+            chain = self.window.network.chain_id.hex()
+            self._task("files", lambda: restore_wallet(source, directory, chain, password),
+                       lambda address: self._activate(directory, address))

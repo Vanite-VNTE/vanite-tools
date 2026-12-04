@@ -1,4 +1,36 @@
-# Vanite reference tools
+# Vanite Desktop and reference tools
+
+## Vanite Desktop
+
+Download the **Vanite Desktop** archive for Windows or Linux x86-64 from [GitHub Releases](https://github.com/Vanite-VNTE/vanite-tools/releases).
+Compare its SHA-256 with `SHA256SUMS`, extract the full archive, and start
+`vanite-desktop.exe` on Windows or `./vanite-desktop` on Linux. The archive
+includes the graphical app and the native CPU/OpenCL worker.
+
+Start a synced [Vanite testnet node](https://github.com/Vanite-VNTE/vanite-node/releases)
+and use **Node settings** to choose its RPC URL. The default is
+`http://127.0.0.1:9944`. The desktop app verifies the testnet genesis.
+
+- **Wallet** shows spendable and locked test VNTE, the receiving address, and
+  account activity from the selected chain. Review the amount, recipient, and
+  fee before sending. Resume an interrupted submission from the same wallet.
+- **Wallet files** opens and creates wallets, imports a recovered private key
+  or an older v2 wallet, and makes password-encrypted backups. Restore into a
+  new folder and compare its receiving address. Keep your working wallet and
+  any separately created friend-request folders private.
+- **Miner** supports CPU and OpenCL GPU mining. Pay block rewards to the active
+  wallet or a chosen address, and search for a personal or friend's prefix or
+  suffix while mining. Use **My requests** to create a public request and
+  recover a returned receipt.
+- **Bounties** lets you browse, post, search and claim. It hides paid and
+  expired jobs by default. Use **Include paid and expired** to view closed
+  jobs or recover your key from a paid bounty.
+
+From a source installation, use `vanite-desktop`, `vanite-wallet --gui`, or
+`vanite-miner --gui`. See the [packaging instructions](desktop/BUILD.md) to build
+the portable archive.
+
+## Reference commands
 
 Three applications connect to a Vanite full node. The miner searches for blocks and optional vanity addresses, the wallet manages test VNTE and bounty settlement, and the explorer reads the selected chain. All three pin the v2 genesis and default to `http://127.0.0.1:9944`. [Node software](https://github.com/Vanite-VNTE/vanite-node) · [Protocol](https://github.com/Vanite-VNTE/vanite-docs)
 

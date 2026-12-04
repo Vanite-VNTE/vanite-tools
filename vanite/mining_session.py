@@ -21,17 +21,24 @@ class Options:
     recipient: str = ""
     personal_search: bool = False
     public_request: str = ""
+    match_kind: str = "prefix"
+
+    @property
+    def mask(self):
+        return self.prefix.rjust(40, "?") if self.match_kind == "suffix" else self.prefix
 
     def checked(self):
         if type(self.personal_search) is not bool or not all(isinstance(value, str) for value in (
-                self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request)):
+                self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request, self.match_kind)):
             raise ValueError("Invalid miner settings")
+        if self.match_kind not in ("prefix", "suffix"):
+            raise ValueError("Choose prefix or suffix for the vanity search.")
         search = self.personal_search and bool(self.prefix.strip())
         prefix = self.prefix.strip().lower().removeprefix("0x")
-        if self.personal_search and self.public_request and not prefix:
-            raise ValueError("Enter the vanity prefix requested by your friend.")
+        if self.personal_search and not prefix:
+            raise ValueError("Enter a vanity pattern or clear the search option.")
         if search and not re.fullmatch(r"[a-f0-9?]{1,40}", prefix):
-            raise ValueError("Enter a prefix of 1–40 hex digits. A ? matches any one digit.")
+            raise ValueError("Enter 1–40 hex digits. A ? matches any one digit.")
         node = self.node.strip()
         if node:
             node = transport.public_origin(node)
@@ -45,7 +52,7 @@ class Options:
         if self.recipient.strip() and not re.fullmatch(r"[0-9a-f]{40}", recipient):
             raise ValueError("The reward address must contain 40 hex digits")
         request = str(Path(self.public_request).expanduser().resolve()) if self.public_request else ""
-        return Options(prefix, node, backend, device, recipient, search, request)
+        return Options(prefix, node, backend, device, recipient, search, request, self.match_kind)
 
 
 def gpu_work_sizes(device, prefix):
@@ -61,6 +68,16 @@ def gpu_work_sizes(device, prefix):
     return {"lanes": lanes, "batch_count": min(4 * lanes, batch_limit), "max_batch_count": batch_limit}
 
 
+def opencl_devices(worker):
+    try:
+        result = subprocess.run([str(worker), "list-devices"], capture_output=True, timeout=15,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
+        devices = transport.decode(result.stdout)["devices"]
+    except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
+        raise ValueError("Could not list OpenCL GPUs. Check the graphics driver or choose CPU.") from exc
+    return devices
+
+
 def run_session(network, directory, options, stop, report, search_target=None):
     options = options.checked()
     url = options.node or network.default_rpc
@@ -70,16 +87,12 @@ def run_session(network, directory, options, stop, report, search_target=None):
     cfg = settings.mining_config(network, directory, url, options.backend,
                                options.device if options.backend == "gpu" else None, options.recipient)
     if options.backend == "gpu":
-        result = subprocess.run([cfg["worker"], "list-devices"], capture_output=True, timeout=15,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if result.returncode:
-            raise ValueError("Could not list OpenCL GPUs. Check the graphics driver or choose CPU.")
-        devices = transport.decode(result.stdout)["devices"]
+        devices = opencl_devices(cfg["worker"])
         selected = next((item for item in devices if item["index"] == int(options.device)), None)
         if selected is None:
             raise ValueError("GPU index is outside the OpenCL device list. Choose an available index or CPU.")
         bounty = search_target.get() if search_target else None
-        cfg.update(gpu_work_sizes(selected, options.prefix if options.personal_search else ""))
+        cfg.update(gpu_work_sizes(selected, options.mask if options.personal_search else ""))
         if bounty:
             initial = gpu_work_sizes(selected, bounty.mask)
             # Keep enough lanes for the configured mining mode when the bounty finishes.
@@ -100,7 +113,7 @@ def run_session(network, directory, options, stop, report, search_target=None):
             request = str(buyer_key.with_name("public-request.json"))
             receipts = buyer_key.parent / "receipts"
         cfg.update(spool_dir=cfg["output_dir"], output_dir=str(receipts),
-                   vanity={"mode": "local", "patterns": [options.prefix],
+                   vanity={"mode": "local", "patterns": [options.mask],
                            "public_request": request})
     report({"event": "connected", "node": url, "recipient": cfg["recipient"]})
     return mining.run(cfg, stop_event=stop, logger=report, search_target=search_target,

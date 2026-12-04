@@ -10,3 +10,5 @@ wallet/
 pending-sdk-block.json
 receipt-*.json
 desktop-miner.json
+desktop-profile.json
+*.vnte-backup

@@ -25,7 +25,9 @@ def output(value):
 def wallet():
     parser = argparse.ArgumentParser(description="Manage a Vanite testnet wallet and vanity bounties")
     common(parser)
-    commands = parser.add_subparsers(dest="action", required=True)
+    parser.set_defaults(rpc=None)
+    parser.add_argument("--gui", action="store_true", help="open the Vanite desktop wallet")
+    commands = parser.add_subparsers(dest="action")
     for name in ("address", "status", "resume", "list"):
         commands.add_parser(name)
     request = commands.add_parser("create-request", help="create an offline split-key vanity request")
@@ -50,7 +52,14 @@ def wallet():
     for name in ("show", "claim", "recover"):
         commands.add_parser(name).add_argument("id")
     args = parser.parse_args()
+    if args.gui and args.action is not None:
+        parser.error("--gui opens the desktop application. Use wallet commands separately.")
+    if not args.gui and args.action is None:
+        parser.error("choose a wallet command or use --gui")
     try:
+        if args.gui:
+            from .desktop import launch
+            return launch(args.directory, args.rpc)
         if args.action in ("create-request", "recover-receipt"):
             from . import keys
             directory = args.request_directory.expanduser().resolve()
@@ -64,7 +73,7 @@ def wallet():
         if args.action == "address":
             address, _ = settings.local_wallet(args.directory)
             return output({"address": "0x" + address})
-        market = BountyMarket(PUBLIC_V2, args.rpc, args.directory)
+        market = BountyMarket(PUBLIC_V2, args.rpc or PUBLIC_V2.default_rpc, args.directory)
         if args.action == "show":
             tip = market.node.tip()
             from .sdk_mining import rpc_hash
@@ -88,27 +97,32 @@ def miner():
     parser = argparse.ArgumentParser(description="Mine Vanite blocks and optionally search for an address")
     common(parser)
     parser.set_defaults(rpc=None)
-    parser.add_argument("--gui", action="store_true", help="open the miner and bounty marketplace")
+    parser.add_argument("--gui", action="store_true", help="open Vanite Desktop on the Miner tab")
     parser.add_argument("--backend", choices=("cpu", "gpu"))
     parser.add_argument("--device", help="OpenCL device index")
     parser.add_argument("--recipient", help="reward address, defaults to your local wallet")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--bounty", help="search for this bounty while mining")
     search.add_argument("--prefix", help="vanity prefix to search for while mining")
-    parser.add_argument("--public-request", metavar="FILE", help="use a friend's public request with --prefix")
+    search.add_argument("--suffix", help="vanity suffix to search for while mining")
+    parser.add_argument("--public-request", metavar="FILE", help="use a friend's public request with a prefix or suffix")
     args = parser.parse_args()
+    pattern = args.suffix if args.suffix is not None else args.prefix
+    kind = "suffix" if args.suffix is not None else "prefix"
     if args.public_request is not None and not args.public_request.strip():
         parser.error("--public-request needs the path to a public request file.")
-    if args.public_request and (args.bounty or (not args.gui and not (args.prefix or "").strip())):
-        parser.error("--public-request needs a direct prefix search. Use --prefix HEX or choose a prefix in the GUI.")
+    if args.public_request and (args.bounty or (not args.gui and not (pattern or "").strip())):
+        parser.error("--public-request needs a direct prefix or suffix search.")
     try:
         from .mining_session import Options, run_session
         if args.gui:
             from .miner_gui import launch
-            overrides = {k: getattr(args, k) for k in ("backend", "device", "recipient", "prefix")
+            overrides = {k: getattr(args, k) for k in ("backend", "device", "recipient")
                          if getattr(args, k) is not None}
-            if args.prefix is not None or args.bounty is not None:
-                overrides["personal_search"] = bool(args.prefix)
+            if pattern is not None:
+                overrides.update(prefix=pattern, match_kind=kind)
+            if pattern is not None or args.bounty is not None:
+                overrides["personal_search"] = bool(pattern)
                 overrides["public_request"] = ""
             if args.public_request:
                 overrides.update(public_request=args.public_request, personal_search=True)
@@ -117,8 +131,8 @@ def miner():
         target = SearchTarget()
         if args.bounty is not None:
             target.select(BountyMarket(PUBLIC_V2, url, args.directory).searchable_listing(args.bounty))
-        options = Options(args.prefix or "", url, args.backend or "cpu", args.device or "0",
-                          args.recipient or "", bool(args.prefix), args.public_request or "")
+        options = Options(pattern or "", url, args.backend or "cpu", args.device or "0",
+                          args.recipient or "", bool(pattern), args.public_request or "", kind)
         run_session(PUBLIC_V2, args.directory, options, threading.Event(),
                     lambda event: print(json.dumps(event), flush=True), target)
     except KeyboardInterrupt:

@@ -25,6 +25,8 @@ class MarketplacePane(ttk.Frame):
         self.follow_head = False
         self.last_read = 0
         self.last_url = None
+        self.mine = tk.BooleanVar(self)
+        self.include_closed = tk.BooleanVar(self)
         self.summary = tk.StringVar(self, "Open the marketplace to read on-chain bounties.")
         self.activity = tk.StringVar(self, "")
         self.wallet_status = tk.StringVar(self, "")
@@ -36,7 +38,11 @@ class MarketplacePane(ttk.Frame):
         self.refresh_button.pack(side="left")
         self.more = ttk.Button(bar, text="Next page", command=lambda: self.refresh(more=True))
         self.more.pack(side="left")
-        ttk.Button(bar, text="My bounties", command=lambda: self.refresh(mine=True)).pack(side="left")
+        self.mine_only = ttk.Checkbutton(bar, text="My bounties", variable=self.mine, command=self.filters_changed)
+        self.mine_only.pack(side="left", padx=(6, 2))
+        self.closed_toggle = ttk.Checkbutton(bar, text="Include paid and expired", variable=self.include_closed,
+                                             command=self.filters_changed)
+        self.closed_toggle.pack(side="left", padx=(4, 2))
         ttk.Button(bar, text="Find ID…", command=self.lookup).pack(side="left")
         ttk.Button(bar, text="Post bounty…", command=self.post).pack(side="right")
 
@@ -61,11 +67,6 @@ class MarketplacePane(ttk.Frame):
             ttk.Button(buttons, text=text, command=fn).pack(side="left")
         for row, var in ((3, self.summary), (4, self.activity), (5, self.wallet_status)):
             ttk.Label(self, textvariable=var, wraplength=600).grid(row=row, column=0, sticky="w")
-        wallet_bar = ttk.Frame(self)
-        wallet_bar.grid(row=6, column=0, sticky="w")
-        ttk.Button(wallet_bar, text="Copy finder address", command=self.copy_wallet).pack(side="left")
-        ttk.Button(wallet_bar, text="Resume transaction", command=lambda: self.transact("resume")).pack(side="left")
-        ttk.Button(wallet_bar, text="Forget pending…", command=lambda: self.transact("inspect_pending")).pack(side="left")
         self.more.state(["disabled"])
         self.after(120, self._poll)
         self.after(15000, self._refresh_visible)
@@ -77,6 +78,20 @@ class MarketplacePane(ttk.Frame):
     def on_show(self):
         if not self.loaded or self.last_url != self.window.node.get() or (self.follow_head and time.monotonic() - self.last_read >= 15):
             self.refresh()
+
+    def filters_changed(self):
+        self.refresh()
+
+    def reset_view(self):
+        self.head = self.cursor = None
+        self.jobs.clear()
+        self.loaded = self.follow_head = False
+        self.address = ""
+        self.activity.set("")
+        self.wallet_status.set("")
+        self.summary.set("Open the marketplace to read on-chain bounties.")
+        self.table.delete(*self.table.get_children())
+        self.more.state(["disabled"])
 
     def _refresh_visible(self):
         if self.cancel.is_set():
@@ -105,6 +120,9 @@ class MarketplacePane(ttk.Frame):
             self.busy.discard(kind)
             if self.cancel.is_set():
                 continue
+            if kind == "read":
+                self.mine_only.state(["!disabled"])
+                self.closed_toggle.state(["!disabled"])
             if error:
                 (self.wallet_status if kind == "wallet" else self.summary).set(error)
             else:
@@ -115,7 +133,7 @@ class MarketplacePane(ttk.Frame):
     def shutdown(self):
         self.cancel.set()
 
-    def refresh(self, more=False, mine=False, ident=None):
+    def refresh(self, more=False, ident=None):
         if "read" in self.busy or (more and not self.cursor):
             return
         try:
@@ -124,6 +142,7 @@ class MarketplacePane(ttk.Frame):
             self.summary.set(str(exc))
             return
         old_head, old_cursor = self.head, self.cursor
+        mine, include_closed = self.mine.get(), self.include_closed.get()
         self.last_url = self.window.node.get()
         self.summary.set("Reading bounties from the selected chain…")
         def read():
@@ -132,20 +151,30 @@ class MarketplacePane(ttk.Frame):
                 ids = [ident] if ident else market.local_ids()
                 jobs = []
                 for key in ids:
+                    if self.cancel.is_set():
+                        break
                     record = market.node.rpc("vanity_bounty", key, head["hash"])
                     if record is not None:
                         jobs.append(Bounty.from_record(key, record))
                 cursor = None
             else:
-                head, jobs, cursor = market.page(old_head if more else None, old_cursor if more else None)
-            address, _ = settings.local_wallet(self.window.directory)
+                head, cursor = (old_head, old_cursor) if more else (None, None)
+                for _ in range(4):
+                    head, jobs, cursor = market.page(head, cursor)
+                    if not include_closed:
+                        jobs = [job for job in jobs if job.status in ("open", "reserved")]
+                    if jobs or not cursor or self.cancel.is_set():
+                        break
+            if mine and not ident and not include_closed:
+                jobs = [job for job in jobs if job.status in ("open", "reserved")]
+            address, _ = settings.local_wallet(market.directory)
             balance = market.node.rpc("vanity_account", "0x" + address, head["hash"])
             return head, jobs, cursor, address, balance["free"], set(market.local_ids(matches_only=True))
         def display(result):
             head, jobs, cursor, address, free, matches = result
             selected = self.table.selection()
             self.head, self.cursor, self.address = head, cursor, "0x" + address
-            self.loaded, self.follow_head, self.last_read = True, not (more or mine or ident), time.monotonic()
+            self.loaded, self.follow_head, self.last_read = True, not (more or ident), time.monotonic()
             self.table.delete(*self.table.get_children())
             self.jobs = {j.ident: j for j in jobs}
             for j in jobs:
@@ -161,9 +190,16 @@ class MarketplacePane(ttk.Frame):
             elif len(jobs) == 1:
                 self.table.selection_set(jobs[0].ident)
             self.more.state(["!disabled"] if cursor else ["disabled"])
-            count = ("1 listing" if len(jobs) == 1 else f"{len(jobs)} listings") if jobs else "No bounties in this view"
+            if not jobs and cursor:
+                count = "No visible listings on these pages. Choose Next page to continue"
+            else:
+                count = ("1 listing" if len(jobs) == 1 else f"{len(jobs)} listings") if jobs else "No bounties in this view"
+            if ident and jobs:
+                count = f"Showing bounty {ident[:14]}…"
             self.summary.set(f"{count} at block {head['height']:,}. Finder balance {coins(free)} test VNTE.")
-        self.run_task("read", read, display)
+        if self.run_task("read", read, display):
+            self.mine_only.state(["disabled"])
+            self.closed_toggle.state(["disabled"])
 
     def selected(self):
         selection = self.table.selection()
@@ -187,12 +223,6 @@ class MarketplacePane(ttk.Frame):
             self.clipboard_clear()
             self.clipboard_append(job.ident)
 
-    def copy_wallet(self):
-        if self.address:
-            self.clipboard_clear()
-            self.clipboard_append(self.address)
-            self.wallet_status.set("Local finder and buyer address copied.")
-
     def search(self):
         job = self.selected()
         if not job:
@@ -213,6 +243,7 @@ class MarketplacePane(ttk.Frame):
             self.window.search_target.select(job)
         else:
             self.window.toggle_mining(bounty=job)
+        self.window.tabs.select(self.window.miner_page)
 
     def stop_search(self):
         self.window.search_target.select(None)
@@ -234,34 +265,22 @@ class MarketplacePane(ttk.Frame):
                 self.activity.set(f"Mining blocks and searching the {job.kind} {job.pattern}.")
 
     def transact(self, action, **fields):
-        if "wallet" in self.busy:
+        if "wallet" in self.busy or self.window.wallet_pane.busy == "transaction":
             self.wallet_status.set("A wallet action is already in progress.")
-            return
+            return False
         try:
             market = self.market()
         except ValueError as exc:
             self.wallet_status.set(str(exc))
-            return
+            return False
         self.wallet_status.set("Waiting for the selected chain. Mining can continue.")
         def done(result):
-            if action == "inspect_pending":
-                transaction = result["transaction"]
-                if messagebox.askokcancel("Forget pending transaction", f"Stop retrying transaction\n{transaction}?\n\n"
-                        "A previously broadcast transaction may still be included. Your saved bounty keys stay in the wallet.", parent=self):
-                    self.transact("forget", transaction=transaction)
-                else:
-                    self.wallet_status.set("The pending transaction is available to resume.")
-                return
-            if action == "forget":
-                self.wallet_status.set("The local retry was cleared.")
-            elif action == "recover":
+            if action == "recover":
                 self.wallet_status.set(f"Buyer key saved to {result['saved']}")
-            elif action == "resume":
-                self.wallet_status.set("Pending transaction confirmed. Select your bounty to continue.")
             else:
                 self.wallet_status.set(f"Bounty {result['id'][:16]}… is {result['state']['status']}.")
             self.refresh(ident=result.get("id") or fields.get("ident"))
-        self.run_task("wallet", lambda: market.transact(action, cancel=self.cancel, **fields), done)
+        return self.run_task("wallet", lambda: market.transact(action, cancel=self.cancel, **fields), done)
 
     def claim(self):
         job = self.selected()
@@ -295,10 +314,9 @@ class MarketplacePane(ttk.Frame):
         dialog.grab_set()
         form = ttk.Frame(dialog, padding=14)
         form.pack(fill="both", expand=True)
-        kind, pattern, amount, lifetime = [tk.StringVar(dialog, s) for s in ("prefix", "", "", "72")]
-        message = tk.StringVar(dialog, f"Posting costs 1 test VNTE and locks the reward. The chain accepts 6–1440 blocks. "
-                               f"Reference finders need at least {MIN_SEARCH_BLOCKS} remaining, more when the pool is busy. "
-                               "Allow additional time to find the pattern.")
+        kind, pattern, amount, lifetime = [tk.StringVar(dialog, s) for s in ("prefix", "", "", "720")]
+        message = tk.StringVar(dialog, f"Posting costs 1 test VNTE and locks the reward. Use {MIN_SEARCH_BLOCKS}–1,440 "
+                               "blocks to give finders time to search and deliver.")
         for i, (name, var) in enumerate((("Match type", kind), ("Hex pattern", pattern), ("Reward in test VNTE", amount),
                                          ("Lifetime in blocks", lifetime))):
             ttk.Label(form, text=name).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
@@ -318,6 +336,15 @@ class MarketplacePane(ttk.Frame):
             except ValueError as exc:
                 message.set(str(exc))
                 return
-            self.transact("post", kind=kind.get(), pattern=value, amount=amount.get().strip(), lifetime=count)
-            dialog.destroy()
+            if not messagebox.askokcancel(
+                "Confirm bounty",
+                f"Lock {amount.get().strip()} test VNTE for a {kind.get()} match of {value} "
+                f"for {count:,} blocks?\n\nThe opening fee is 1 test VNTE.",
+                parent=dialog,
+            ):
+                return
+            if self.transact("post", kind=kind.get(), pattern=value, amount=amount.get().strip(), lifetime=count):
+                dialog.destroy()
+            else:
+                message.set(self.wallet_status.get())
         ttk.Button(form, text="Post and lock reward", command=submit).grid(row=5, column=1, sticky="e")

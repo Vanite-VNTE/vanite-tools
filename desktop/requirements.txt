@@ -1,0 +1,5 @@
+PyInstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+cryptography==50.0.2
+coincurve==19.0.1; sys_platform == 'win32' and python_version >= '3.14'
+coincurve==21.0.0; sys_platform != 'win32' or python_version < '3.14'

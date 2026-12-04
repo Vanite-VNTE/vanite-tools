@@ -13,18 +13,21 @@ from tempfile import NamedTemporaryFile
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, font, messagebox, ttk
+from tkinter import filedialog, font, messagebox, simpledialog, ttk
 from uuid import uuid4
+import webbrowser
 
+from . import settings
 from .protocol import unhex
 from . import keys as client
 from .keys import export_receipt_key as export_key
 from .mining import read_public_request
 from . import protocol as ref
 from . import transport
-from .mining_session import Options, run_session
+from .mining_session import Options, opencl_devices, run_session
 from .bounty_market import BountyMarket, SearchTarget
 from .sdk_mining import PUBLIC_V2, SdkMiningNode, SdkNetwork, rpc_hash
+from .wallet_gui import NODE_RELEASE, WalletPane
 
 
 def save_options(path, options):
@@ -60,7 +63,7 @@ def gui_network(manifest=None):
 
 def initial_options(directory, network):
     settings = directory / network.chain_id.hex() / "desktop-miner.json"
-    defaults = Options(node=network.default_rpc, personal_search=False)
+    defaults = Options(node=network.default_rpc, backend="cpu", personal_search=False)
     if settings.is_file():
         options = Options(**json.loads(settings.read_text(encoding="utf-8"))).checked()
         return replace(options, node=options.node or defaults.node)
@@ -87,27 +90,27 @@ def recent_matches(receipts, limit=100, *, other_directories=()):
             continue
 
 
-BG, CARD, FIELD = "#101925", "#1a2938", "#101e2a"
-FG, MUTED, LINE = "#f3f7fa", "#b0c0cb", "#536777"
-ACCENT, INK, WARNING = "#66e5b4", "#092b23", "#ffbb85"
+BG, CARD, FIELD = "#0b1623", "#162537", "#102030"
+FG, MUTED, LINE = "#f3f7fa", "#b0c3d2", "#52697d"
+ACCENT, INK, WARNING = "#99ddf4", "#0d2939", "#ffbb85"
 HISTORY_LIMIT = 100
 
 
 class MinerWindow:
-    def __init__(self, root, network, directory, url=None, *, overrides=None, bounty_id=None):
+    def __init__(self, root, network, directory, url=None, *, overrides=None, bounty_id=None,
+                 start_tab="miner", remember_wallet=None):
         self.root = root
         self.network = network
-        self.directory = Path(directory).expanduser().resolve()
-        chain = self.directory / network.chain_id.hex()
-        self.settings = chain / "desktop-miner.json"
-        self.wallet = chain / "vanity" / "wallet"
-        self.friend_receipts = chain / "friend-receipts"
+        self._wallet_paths(directory)
+        self.remember_wallet = remember_wallet
         self.stop = threading.Event()
         self.search_target = SearchTarget() if isinstance(network, SdkNetwork) else None
         self.marketplace = None
+        self.wallet_pane = None
         self.events = queue.Queue(maxsize=256)
         self.thread = None
         self.closing = False
+        self.detecting = False
         self.started = 0
         self.samples = deque()
         self.device_name = ""
@@ -122,11 +125,13 @@ class MinerWindow:
             note = "Saved settings could not be read. Check the fields before starting."
         options = replace(options, **(overrides or {}), node=options.node if url is None else url).checked()
         if bounty_id is not None:
+            options = replace(options, personal_search=False, public_request="")
             market = BountyMarket(network, options.node, self.directory)
             job = market.searchable_listing(bounty_id)
             self.search_target.select(job)
             note = f"Selected bounty {job.ident} ({job.kind} {job.pattern}). Press Start mining to search."
         self.prefix = tk.StringVar(root, options.prefix)
+        self.match_kind = tk.StringVar(root, options.match_kind)
         self.personal_search = tk.BooleanVar(root, options.personal_search)
         self.public_request = tk.StringVar(root, options.public_request)
         self.node = tk.StringVar(root, options.node)
@@ -141,8 +146,21 @@ class MinerWindow:
         self.found = tk.StringVar(root, "0")
         self.payout = tk.StringVar(root, "")
         self.controls = []
-        self._layout()
+        self._layout(start_tab)
         self._controls()
+        self._load_matches()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(150, self._poll)
+
+    def _wallet_paths(self, directory):
+        self.directory = Path(directory).expanduser().resolve()
+        chain = self.directory / self.network.chain_id.hex()
+        self.settings = chain / "desktop-miner.json"
+        self.wallet = chain / "vanity" / "wallet"
+        self.friend_receipts = chain / "friend-receipts"
+
+    def _load_matches(self):
+        self.results.delete(*self.results.get_children())
         try:
             for path, address, pattern in recent_matches(self.wallet / "receipts", HISTORY_LIMIT,
                                                         other_directories=(self.friend_receipts,)):
@@ -150,13 +168,10 @@ class MinerWindow:
         except OSError as exc:
             self.detail.set(f"Could not load saved matches. {exc}")
         self._results_state()
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.root.after(150, self._poll)
 
-    def _layout(self):
+    def _layout(self, start_tab):
         root = self.root
-        title = "Vanite Miner · Public testnet"
-        root.title(title)
+        root.title("Vanite Desktop · Wallet and Miner")
         root.configure(background=BG)
         families = set(font.families(root))
         sans = next((name for name in ("Inter", "Segoe UI", "DejaVu Sans") if name in families), "TkDefaultFont")
@@ -165,8 +180,17 @@ class MinerWindow:
         style = ttk.Style(root)
         style.theme_use("clam")
         style.configure(".", font=(sans, 10), background=BG, foreground=FG)
+        style.configure("Panel.TFrame", background=CARD)
+        style.configure("Panel.TLabel", background=CARD, foreground=MUTED)
+        style.configure("Balance.TLabel", background=CARD, foreground=ACCENT, font=(mono, 23, "bold"))
+        style.configure("Section.TLabel", font=(sans, 13, "bold"))
+        style.configure("TNotebook", background=BG, borderwidth=0)
+        style.configure("TNotebook.Tab", background=CARD, padding=(19, 9), foreground=MUTED, focuscolor=ACCENT)
+        style.map("TNotebook.Tab", background=[("selected", "#284357"), ("active", "#223748")],
+                  foreground=[("selected", FG)])
         style.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
                         bordercolor=LINE, lightcolor=FIELD, darkcolor=FIELD, padding=(7, 5))
+        style.configure("Code.TEntry", font=(mono, 10))
         style.configure("TCombobox", fieldbackground=FIELD, foreground=FG, arrowcolor=FG,
                         background=CARD, bordercolor=LINE, padding=(6, 4))
         for kind in ("TEntry", "TCombobox"):
@@ -181,7 +205,7 @@ class MinerWindow:
         style.map("TButton", background=[("active", "#304555")], foreground=[("disabled", MUTED)])
         style.configure("Go.TButton", background=ACCENT, foreground=INK, borderwidth=0,
                         focuscolor=INK, font=(sans, 11, "bold"), padding=(16, 9))
-        style.map("Go.TButton", background=[("disabled", LINE), ("active", "#90f0cc")],
+        style.map("Go.TButton", background=[("disabled", LINE), ("active", "#c1edfb")],
                   foreground=[("!disabled", INK)])
         style.configure("Treeview", background=FIELD, fieldbackground=FIELD, foreground=FG,
                         borderwidth=0, font=(mono, 10), rowheight=27)
@@ -190,65 +214,94 @@ class MinerWindow:
                         font=(sans, 9, "bold"), padding=(4, 3))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
-        body = tk.Frame(root, bg=BG, padx=22, pady=16)
-        body.grid(sticky="nsew")
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(4, weight=1)
+        shell = tk.Frame(root, bg=BG, padx=22, pady=15)
+        shell.grid(sticky="nsew")
+        shell.columnconfigure(0, weight=1)
+        shell.rowconfigure(1, weight=1)
 
         def label(parent, text="", *, size=10, color=FG, bold=False, fixed=False, **kw):
             return tk.Label(parent, text=text, anchor="w", font=(mono if fixed else sans, size,
                             "bold" if bold else "normal"), bg=parent["bg"], fg=color, **kw)
 
-        header = tk.Frame(body, bg=BG)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        header.columnconfigure(0, weight=1)
-        label(header, title, size=21, bold=True).grid(sticky="w")
-        self.badge = label(header, textvariable=self.status, color=ACCENT, bold=True, padx=12, pady=4)
+        header = tk.Frame(shell, bg=BG)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        header.columnconfigure(1, weight=1)
+        for icon in (Path(__file__).with_name("vanite.png"), Path(__file__).parents[1] / "web/static/vanite.png"):
+            if icon.is_file():
+                self.icon = tk.PhotoImage(file=str(icon))
+                root.iconphoto(True, self.icon)
+                self.logo = self.icon.subsample(max(1, self.icon.width() // 40))
+                label(header, image=self.logo).grid(
+                    row=0, column=0, rowspan=2, sticky="w", padx=(0, 10))
+                break
+        label(header, "Vanite Desktop", size=21, bold=True).grid(row=0, column=1, sticky="w")
+        label(header, "Public testnet", color=MUTED).grid(row=1, column=1, sticky="w")
+        self.node_button = ttk.Button(header, text="Node settings…", command=self.node_settings)
+        self.node_button.grid(row=0, column=2, rowspan=2, sticky="e")
+
+        self.tabs = ttk.Notebook(shell)
+        self.tabs.grid(row=1, column=0, sticky="nsew")
+        self.tabs.enable_traversal()
+        if self.search_target is not None:
+            self.wallet_pane = WalletPane(self.tabs, self)
+            self.tabs.add(self.wallet_pane, text="Wallet")
+        body = self.miner_page = tk.Frame(self.tabs, bg=BG, pady=12)
+        self.tabs.add(body, text="Miner")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(4, weight=1)
+
+        mining_header = tk.Frame(body, bg=BG)
+        mining_header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        mining_header.columnconfigure(0, weight=1)
+        label(mining_header, "Mining", size=13, bold=True).grid(sticky="w")
+        self.badge = label(mining_header, textvariable=self.status, color=ACCENT, bold=True, padx=12, pady=4)
         self.badge.configure(bg=CARD)
         self.badge.grid(row=0, column=1, sticky="e")
 
         setup = tk.Frame(body, bg=CARD, padx=14, pady=10)
         setup.grid(row=1, column=0, sticky="ew")
-        setup.columnconfigure(0, weight=3)
         setup.columnconfigure(1, weight=1)
-        node_label = "Node RPC URL" if isinstance(self.network, SdkNetwork) else "Node URL  ·  blank for automatic"
-        fields = (("Search vanity prefix", self.prefix, 0, 0, 1), ("Backend", self.backend, 0, 1, 1),
-                  ("GPU index", self.device, 0, 2, 1), (node_label, self.node, 4, 0, 3),
-                  ("Reward address", self.recipient, 6, 0, 3))
-        for title, var, row, col, span in fields:
-            pad = (0, 8) if col < 2 and span == 1 else 0
-            if var is self.prefix:
-                caption = ttk.Checkbutton(setup, text=title, variable=self.personal_search, command=self._controls)
-                self.controls.append(caption)
-            else:
-                caption = label(setup, title, size=9, color=MUTED, bold=True)
-            caption.grid(row=row, column=col, columnspan=span, sticky="w", pady=(4, 2))
-            if var is self.backend:
-                widget = ttk.Combobox(setup, textvariable=var, values=("GPU", "CPU"), width=7, state="readonly")
-                widget.bind("<<ComboboxSelected>>", lambda event: self._controls())
-            else:
-                widget = ttk.Entry(setup, textvariable=var, width=8 if var is self.device else 20, font=(mono, 10))
-            if var is self.device:
-                self.device_entry = widget
-            if var is self.prefix:
-                self.prefix_entry = widget
-            self.controls.append(widget)
-            widget.grid(row=row + 1, column=col, columnspan=span, sticky="ew", padx=pad, pady=(0, 3))
+        label(setup, "Backend", size=9, color=MUTED, bold=True).grid(row=0, column=0, sticky="w")
+        backend = ttk.Combobox(setup, textvariable=self.backend, values=("CPU", "GPU"), width=8, state="readonly")
+        backend.grid(row=1, column=0, sticky="w", padx=(0, 10))
+        backend.bind("<<ComboboxSelected>>", lambda _: self._controls())
+        label(setup, "GPU index", size=9, color=MUTED, bold=True).grid(row=0, column=1, sticky="w")
+        devices = tk.Frame(setup, bg=CARD)
+        devices.grid(row=1, column=1, columnspan=2, sticky="w")
+        self.device_entry = ttk.Entry(devices, textvariable=self.device, width=6)
+        self.device_entry.pack(side="left", padx=(0, 8))
+        self.detect_button = ttk.Button(devices, text="Detect GPUs…", command=self.detect_devices)
+        self.detect_button.pack(side="left")
+
+        search = ttk.Checkbutton(setup, text="Search for a vanity address", variable=self.personal_search,
+                                 command=self._controls)
+        search.grid(row=2, column=0, columnspan=3, sticky="w", pady=(9, 3))
+        self.kind_entry = ttk.Combobox(setup, textvariable=self.match_kind, values=("prefix", "suffix"),
+                                       width=8, state="readonly")
+        self.kind_entry.grid(row=3, column=0, sticky="ew", padx=(0, 10))
+        self.prefix_entry = ttk.Entry(setup, textvariable=self.prefix, style="Code.TEntry")
+        self.prefix_entry.grid(row=3, column=1, columnspan=2, sticky="ew")
         label(setup, "Friend’s public request (leave blank for your own address)", size=9, color=MUTED).grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(4, 2))
-        self.request_entry = ttk.Entry(setup, textvariable=self.public_request, width=20)
-        self.request_entry.grid(row=3, column=0, sticky="ew", padx=(0, 8))
-        choose = ttk.Button(setup, text="Choose file…", command=self.choose_request)
-        choose.grid(row=3, column=1, sticky="ew", padx=(0, 8))
-        self.controls.extend((self.request_entry, choose))
-        owner = ttk.Menubutton(setup, text="My requests")
+            row=4, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        request = tk.Frame(setup, bg=CARD)
+        request.columnconfigure(0, weight=1)
+        request.grid(row=5, column=0, columnspan=3, sticky="ew")
+        self.request_entry = ttk.Entry(request, textvariable=self.public_request, width=20)
+        self.request_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        choose = ttk.Button(request, text="Choose file…", command=self.choose_request)
+        choose.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        owner = ttk.Menubutton(request, text="My requests")
         menu = tk.Menu(owner, tearoff=False)
         menu.add_command(label="Create public request…", command=self.create_request)
         menu.add_command(label="Recover returned receipt…", command=self.recover_receipt)
         owner.configure(menu=menu)
-        owner.grid(row=3, column=2, sticky="ew")
-        label(setup, "An empty reward address uses your local testnet wallet.", size=9, color=MUTED).grid(
-            row=8, column=0, columnspan=3, sticky="w", pady=(1, 0))
+        owner.grid(row=0, column=2, sticky="ew")
+        label(setup, "Reward address (blank uses the active wallet)", size=9, color=MUTED, bold=True).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        recipient = ttk.Entry(setup, textvariable=self.recipient, style="Code.TEntry")
+        recipient.grid(row=7, column=0, columnspan=3, sticky="ew")
+        self.controls.extend((backend, self.device_entry, search, self.kind_entry, self.prefix_entry,
+                              self.request_entry, choose, recipient))
 
         action = tk.Frame(body, bg=BG)
         action.grid(row=2, column=0, sticky="ew", pady=(12, 10))
@@ -273,17 +326,10 @@ class MinerWindow:
 
         if self.search_target is not None:
             from .bounty_market_gui import MarketplacePane
-            tabs = ttk.Notebook(body)
-            tabs.grid(row=4, column=0, sticky="nsew")
-            matches = tk.Frame(tabs, bg=BG)
-            tabs.add(matches, text="Vanity matches")
-            self.marketplace = MarketplacePane(tabs, self)
-            tabs.add(self.marketplace, text="Bounty marketplace")
-            tabs.bind("<<NotebookTabChanged>>", lambda _: self.marketplace.on_show()
-                      if tabs.select() == str(self.marketplace) else None)
-        else:
-            matches = tk.Frame(body, bg=BG)
-            matches.grid(row=4, column=0, sticky="nsew")
+            self.marketplace = MarketplacePane(self.tabs, self)
+            self.tabs.add(self.marketplace, text="Bounties")
+        matches = tk.Frame(body, bg=BG)
+        matches.grid(row=4, column=0, sticky="nsew")
         matches.columnconfigure(0, weight=1)
         matches.rowconfigure(1, weight=1)
         bar = tk.Frame(matches, bg=BG)
@@ -302,11 +348,11 @@ class MinerWindow:
         table.grid(row=1, column=0, sticky="nsew")
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
-        self.results = ttk.Treeview(table, columns=("prefix", "address"), show="headings",
+        self.results = ttk.Treeview(table, columns=("pattern", "address"), show="headings",
                                     selectmode="browse", height=4)
-        self.results.heading("prefix", text="Prefix", anchor="w")
+        self.results.heading("pattern", text="Pattern", anchor="w")
         self.results.heading("address", text="Address", anchor="w")
-        self.results.column("prefix", width=125, minwidth=65, stretch=False)
+        self.results.column("pattern", width=125, minwidth=65, stretch=False)
         self.results.column("address", width=340, minwidth=300, stretch=True)
         self.results.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(table, command=self.results.yview)
@@ -314,18 +360,128 @@ class MinerWindow:
         self.results.configure(yscrollcommand=scroll.set)
         self.results.bind("<<TreeviewSelect>>", lambda event: self._results_state())
         self.empty = label(table, "Saved vanity matches appear here.", color=MUTED)
+        if start_tab == "wallet" and self.wallet_pane:
+            self.tabs.select(self.wallet_pane)
+        elif start_tab == "bounties" and self.marketplace:
+            self.tabs.select(self.marketplace)
+        else:
+            self.tabs.select(self.miner_page)
+            (self.prefix_entry if self.personal_search.get() else self.toggle).focus_set()
+        self.tabs.bind("<<NotebookTabChanged>>", self._show_tab)
+        root.after_idle(self._show_tab)
         root.update_idletasks()
-        root.minsize(max(620, body.winfo_reqwidth()), body.winfo_reqheight())
-        (self.prefix_entry if self.personal_search.get() else self.toggle).focus_set()
+        root.minsize(max(700, shell.winfo_reqwidth()), shell.winfo_reqheight())
+
+    def _show_tab(self, _=None):
+        selected = self.tabs.select()
+        if self.wallet_pane and selected == str(self.wallet_pane):
+            self.wallet_pane.on_show()
+        if self.marketplace and selected == str(self.marketplace):
+            self.marketplace.on_show()
 
     def _controls(self):
         for widget in self.controls:
             widget.state(["disabled"] if self.thread else ["!disabled"])
         if self.backend.get() == "CPU":
             self.device_entry.state(["disabled"])
+        self.detect_button.state(["disabled"] if self.thread or self.detecting else ["!disabled"])
         if not self.personal_search.get():
             self.prefix_entry.state(["disabled"])
             self.request_entry.state(["disabled"])
+            self.kind_entry.state(["disabled"])
+
+    def market_busy(self):
+        return bool(self.marketplace and self.marketplace.busy)
+
+    def market_wallet_busy(self):
+        return bool(self.marketplace and "wallet" in self.marketplace.busy)
+
+    def select_wallet(self, directory):
+        self._wallet_paths(directory)
+        try:
+            if self.settings.is_file():
+                self.node.set(initial_options(self.directory, self.network).node)
+            else:
+                save_options(self.settings, Options(node=self.node.get(), backend="cpu"))
+        except (OSError, TypeError, ValueError):
+            self.detail.set("Check node settings for this wallet before mining.")
+        self.recipient.set("")
+        self.public_request.set("")
+        self.payout.set("")
+        if self.search_target:
+            self.search_target.select(None)
+        self._load_matches()
+        if self.marketplace:
+            self.marketplace.reset_view()
+        self.wallet_pane.reset()
+        if self.remember_wallet:
+            try:
+                self.remember_wallet(self.directory)
+            except OSError:
+                messagebox.showinfo("Wallet opened", "The selected wallet could not be saved as the startup wallet.",
+                                    parent=self.root)
+
+    def node_settings(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Vanite node settings")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        pane = ttk.Frame(dialog, padding=16)
+        pane.pack(fill="both", expand=True)
+        pane.columnconfigure(0, weight=1)
+        address = tk.StringVar(dialog, self.node.get())
+        note = tk.StringVar(dialog, "Connect to a synced local Vanite node or a trusted HTTPS node.")
+        ttk.Label(pane, text="Vanite node RPC URL").grid(row=0, column=0, columnspan=2, sticky="w")
+        entry = ttk.Entry(pane, textvariable=address, width=48)
+        entry.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 8))
+        entry.focus_set()
+        ttk.Label(pane, textvariable=note, wraplength=390).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        def apply():
+            if self.thread or self.market_busy() or (self.wallet_pane and self.wallet_pane.busy):
+                note.set("Stop mining and let the current wallet and bounty actions finish before changing nodes.")
+                return
+            try:
+                rpc = transport.public_origin(address.get().strip() or self.network.default_rpc)
+                try:
+                    options = initial_options(self.directory, self.network)
+                except (OSError, TypeError, ValueError):
+                    options = Options(backend="cpu", personal_search=False)
+                save_options(self.settings, replace(options, node=rpc))
+            except (OSError, ValueError) as exc:
+                note.set(str(exc))
+                return
+            self.node.set(rpc)
+            if self.search_target:
+                self.search_target.select(None)
+            if self.marketplace:
+                self.marketplace.reset_view()
+            if self.wallet_pane:
+                self.wallet_pane.reset()
+            self._show_tab()
+            dialog.destroy()
+
+        ttk.Button(pane, text="Download Vanite Node", command=lambda: webbrowser.open(NODE_RELEASE)).grid(
+            row=3, column=0, sticky="w", padx=(0, 8))
+        ttk.Button(pane, text="Save connection", style="Go.TButton", command=apply).grid(
+            row=3, column=1, sticky="e")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+
+    def detect_devices(self):
+        if self.detecting or self.thread:
+            return
+        self.detecting = True
+        self._controls()
+        self.detail.set("Looking for OpenCL devices…")
+
+        def detect():
+            try:
+                devices = opencl_devices(settings.worker_path())
+                self.events.put({"event": "devices", "devices": devices})
+            except (OSError, ValueError) as exc:
+                self.events.put({"event": "devices", "error": str(exc)})
+
+        threading.Thread(target=detect, name="vanite-opencl-devices", daemon=True).start()
 
     def _results_state(self):
         selected = self.results.selection()
@@ -352,7 +508,7 @@ class MinerWindow:
         try:
             options = Options(self.prefix.get(), self.node.get(), self.backend.get(),
                               self.device.get(), self.recipient.get(), self.personal_search.get(),
-                              self.public_request.get()).checked()
+                              self.public_request.get(), self.match_kind.get()).checked()
             save_options(self.settings, options)
         except (OSError, ValueError) as exc:
             self._state("Check settings", str(exc), True)
@@ -400,7 +556,29 @@ class MinerWindow:
     def _event(self, event):
         kind = event["event"]
         stopping = self.stop.is_set()
-        if kind in ("bounty_match", "bounty_unavailable", "search_changed"):
+        if kind == "devices":
+            self.detecting = False
+            self._controls()
+            if self.closing or self.thread:
+                return
+            devices = event.get("devices") or []
+            if not devices:
+                self.detail.set(event.get("error") or "No OpenCL GPUs detected. Choose CPU to mine.")
+                return
+            indexes = {d["index"] for d in devices}
+            choices = "\n".join(f"{d['index']}  {d['name']}" for d in devices)
+            selected = simpledialog.askinteger("Select an OpenCL GPU", f"{choices}\n\nGPU index", parent=self.root,
+                                               initialvalue=min(indexes))
+            if selected in indexes:
+                self.device.set(str(selected))
+                self.backend.set("GPU")
+                self.detail.set(f"OpenCL GPU {selected} selected.")
+                self._controls()
+            elif selected is not None:
+                self.detail.set("No GPU has that index.")
+            else:
+                self.detail.set("GPU selection was cancelled.")
+        elif kind in ("bounty_match", "bounty_unavailable", "search_changed"):
             self.marketplace.mining_event(event)
         elif kind == "vanity_match":
             path = event["receipt"]
@@ -455,7 +633,7 @@ class MinerWindow:
             except queue.Empty:
                 break
             self._event(event)
-        if self.closing and self.thread is None and not (self.marketplace and self.marketplace.busy):
+        if self.closing and self.thread is None and not self.market_busy() and not (self.wallet_pane and self.wallet_pane.busy):
             self.root.destroy()
             return
         if self.thread:
@@ -473,7 +651,7 @@ class MinerWindow:
         selected = self.results.selection()
         if selected:
             self.root.clipboard_clear()
-            self.root.clipboard_append(self.results.item(selected[0], "values")[1])
+            self.root.clipboard_append("0x" + self.results.item(selected[0], "values")[1].removeprefix("0x"))
 
     def copy_receipt_path(self):
         selected = self.results.selection()
@@ -508,7 +686,7 @@ class MinerWindow:
             public_file = directory / "public-request.json"
             self.root.clipboard_clear()
             self.root.clipboard_append(str(public_file))
-            messagebox.showinfo("Request created", f"Share only {public_file} and your chosen prefix.\n\n"
+            messagebox.showinfo("Request created", f"Share only {public_file} and your chosen pattern.\n\n"
                                 "The public file path was copied. Keep the request folder for recovery.", parent=self.root)
         except (OSError, ValueError) as exc:
             messagebox.showerror("Could not create request", str(exc), parent=self.root)
@@ -567,9 +745,11 @@ class MinerWindow:
                                  "and that its key file and export directory are accessible.", parent=self.root)
 
     def close(self):
+        if self.wallet_pane:
+            self.wallet_pane.cancel.set()
         if self.marketplace:
             self.marketplace.shutdown()
-        if self.thread or (self.marketplace and self.marketplace.busy):
+        if self.thread or self.market_busy() or (self.wallet_pane and self.wallet_pane.busy):
             self.closing = True
             if self.thread and not self.stop.is_set():
                 self.toggle_mining()
@@ -577,7 +757,8 @@ class MinerWindow:
             self.root.destroy()
 
 
-def launch(manifest, directory, url=None, *, overrides=None, bounty_id=None):
+def launch(manifest, directory, url=None, *, overrides=None, bounty_id=None, start_tab="miner",
+           remember_wallet=None):
     root = tk.Tk()
     try:
         network = gui_network(manifest)
@@ -587,7 +768,8 @@ def launch(manifest, directory, url=None, *, overrides=None, bounty_id=None):
         root.destroy()
         return
     try:
-        MinerWindow(root, network, directory, url, overrides=overrides, bounty_id=bounty_id)
+        MinerWindow(root, network, directory, url, overrides=overrides, bounty_id=bounty_id,
+                    start_tab=start_tab, remember_wallet=remember_wallet)
     except Exception:
         root.destroy()
         raise

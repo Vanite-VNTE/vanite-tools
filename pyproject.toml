@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vanite-tools"
-version = "0.2.0"
+version = "0.3.0"
 description = "Vanite reference miner, wallet, and block explorer"
 requires-python = ">=3.11"
 dependencies = [
@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+vanite-desktop = "vanite.desktop:main"
 vanite-miner = "vanite.cli:miner"
 vanite-wallet = "vanite.cli:wallet"
 vanite-explorer = "vanite.explorer:main"

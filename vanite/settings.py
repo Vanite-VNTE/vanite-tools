@@ -38,7 +38,7 @@ def local_wallet(directory):
     return ref.address(point).hex(), key_file
 
 
-def mining_config(network, directory, url, backend, device, recipient=None):
+def worker_path():
     root = Path(__file__).resolve().parents[1]
     name = "vanite-worker.exe" if os.name == "nt" else "vanite-worker"
     candidates = (os.environ.get("VANITE_WORKER"), root / "vanite" / "bin" / name, root / "bin" / name,
@@ -47,6 +47,11 @@ def mining_config(network, directory, url, backend, device, recipient=None):
     worker = next((Path(item) for item in candidates if item and Path(item).is_file()), None)
     if worker is None:
         raise ValueError("Build vanite-worker or set VANITE_WORKER to its executable")
+    return worker
+
+
+def mining_config(network, directory, url, backend, device, recipient=None):
+    worker = worker_path()
     recipient = unhex(recipient or local_wallet(directory)[0], 20).hex()
     output = Path(directory).expanduser().resolve() / network.chain_id.hex() / ("miner-" + recipient)
     return {"worker": str(worker), "recipient": recipient, "output_dir": str(output), "node_url": url,
