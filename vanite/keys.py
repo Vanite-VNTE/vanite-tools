@@ -37,6 +37,10 @@ def write_private(path,text):
 
 
 def replace_private(path, data):
+    publish_private(path, data, replace=True)
+
+
+def publish_private(path, data, *, replace):
     path = Path(path)
     temporary = NamedTemporaryFile(dir=path.parent, delete=False)
     try:
@@ -44,7 +48,12 @@ def replace_private(path, data):
             temporary.write(data)
             temporary.flush()
             os.fsync(temporary.fileno())
-        os.replace(temporary.name, path)
+        if replace:
+            os.replace(temporary.name, path)
+        elif os.name == "nt":
+            os.rename(temporary.name, path)  # Windows rejects an existing destination.
+        else:
+            os.link(temporary.name, path)
         if os.name != "nt":
             fd = os.open(path.parent, os.O_RDONLY)
             try:

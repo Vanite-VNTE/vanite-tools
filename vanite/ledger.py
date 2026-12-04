@@ -1,7 +1,6 @@
 """Locally signed payments and the on-chain bounty lifecycle."""
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -9,7 +8,7 @@ import time
 from threading import Event
 from typing import Callable
 from . import protocol as ref
-from .keys import replace_private
+from .keys import publish_private, replace_private
 from . import sdk_tx
 from .sdk_mining import _compact, rpc_hash
 DOMAIN = ref.BOUNTY_TRANSACTION_DOMAIN
@@ -39,6 +38,19 @@ def format_coins(atoms, decimals):
 
 def secret():
     return f"{secrets.randbelow(ref.N - 1) + 1:064x}"
+
+
+def _matching_export(path, expected, *, reuse=True):
+    try:
+        with path.open("rb") as stream:
+            if not reuse:
+                raise FileExistsError(str(path))
+            existing = json.load(stream)
+    except FileNotFoundError:
+        return False
+    if existing != expected:
+        raise ValueError("The existing export differs from the verified buyer key. It was preserved.")
+    return True
 
 
 @dataclass(frozen=True)
@@ -249,31 +261,42 @@ class Wallet:
             raise ValueError("Insufficient spendable test VNTE.")
         return self.include_remote(self.wire(0, "participant", bytes.fromhex(destination[2:]) + amount.to_bytes(8, "little")))
 
-    def recover(self, ident, destination, *, reuse_verified=False):
-        receipt = self.show(ident)
-        if not receipt.get("buyer_key_verified"):
-            raise ValueError(
-                "Recovery needs the buyer's original job key and a selected paid receipt."
-            )
-        scalar = (
-            int(self.jobs[ident]["buyer_secret"], 16)
-            + int(receipt["state"]["scalar"], 16)
-        ) % ref.N
-        export = {"address": receipt["vanity_address"], "private_key": f"{scalar:064x}"}
-        result = {"address": receipt["vanity_address"], "saved": str(destination)}
-        try:
-            fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            if not reuse_verified:
+    def recover(self, ident, destination=None, *, reuse_verified=False):
+        job = self.jobs.get(ident, {})
+        selected = None
+        if "used_offset" in job:
+            # Funds may already be at this address even if the paying branch later changes.
+            export = {"address": job["used_address"], "private_key": job["recovered_key"]}
+            if self.sign("public", export["private_key"])["address"] != export["address"]:
+                raise ValueError("The saved bounty key does not match its selected address.")
+        else:
+            receipt, key = self._receipt_and_key(ident)
+            if key is None:
+                raise ValueError("Recovery needs the buyer's original job key and a selected paid receipt.")
+            export = {"address": receipt["vanity_address"], "private_key": key}
+            selected = dict(job, buyer_public=receipt["buyer"], used_offset=receipt["state"]["scalar"],
+                            used_address=export["address"], recovered_key=key)
+            del selected["buyer_secret"]
+        standard = self.path.with_name("buyer-" + rpc_hash(ident).hex() + ".json")
+        if destination is None:
+            destination, reuse_verified = standard, True
+        else:
+            destination = Path(destination)
+        if selected is not None and destination != standard:
+            # Older v3 wallets recorded the first delivery only in the standard export.
+            _matching_export(standard, export)
+        exists = _matching_export(destination, export, reuse=reuse_verified)
+
+        if selected is not None:
+            self.jobs[ident] = selected
+            try:
+                self.save()  # Commit the choice before publishing a spending key.
+            except BaseException:
+                self.jobs[ident] = job
                 raise
-            if json.loads(Path(destination).read_text()) != export:
-                raise ValueError("The existing export differs from the verified buyer key.")
-            return result
-        with os.fdopen(fd, "w") as output:
-            json.dump(export, output)
-            output.flush()
-            os.fsync(output.fileno())
-        return result
+        if not exists:
+            publish_private(destination, json.dumps(export).encode(), replace=False)
+        return {"address": export["address"], "saved": str(destination)}
 
     def open(self, kind, pattern, amount, lifetime, *, allow_short_lifetime=False):
         if kind not in ("prefix", "suffix"):
@@ -295,9 +318,14 @@ class Wallet:
                 "The buyer needs enough test VNTE for the bounty and opening fee."
             )
         key = secret()
-        buyer = bytes.fromhex(self.sign("public", key)["public"])
+        buyer_public = self.sign("public", key)["public"]
+        if buyer_public == self.account("participant")["public"] or any(
+            key in (job.get("buyer_secret"), job.get("recovered_key")) or job.get("buyer_public") == buyer_public
+            for job in self.jobs.values()
+        ):
+            raise ValueError("The generated buyer key is already in this wallet. Try posting again with a fresh key.")
         body = (
-            buyer
+            bytes.fromhex(buyer_public)
             + bytes([1 if kind == "prefix" else 2])
             + _compact(len(pattern))
             + pattern.encode()
@@ -352,26 +380,35 @@ class Wallet:
         return a
 
     def show(self, ident):
+        receipt, _ = self._receipt_and_key(ident)
+        return receipt
+
+    def _receipt_and_key(self, ident):
         head = self.head()
         record = self.record(ident, head)
         result = {"id": ident, "height": head["height"], **record}
         result["amount_coins"] = format_coins(record["amount"], self.decimals)
-        if record["state"]["status"] == "paid":
-            scalar = int(record["state"]["scalar"], 16)
-            point = ref.add(
-                ref.decode(bytes.fromhex(record["buyer"])), ref.multiply(scalar)
-            )
-            result["vanity_address"] = "0x" + ref.address(point).hex()
-            buyer = self.jobs.get(ident, {}).get("buyer_secret")
-            if buyer:
-                combined = (int(buyer, 16) + scalar) % ref.N
-                recovered = self.sign("public", f"{combined:064x}")["address"]
-                own = self.jobs[ident]
-                mask = own["pattern"] if own["kind"] == "prefix" else own["pattern"].rjust(40, "?")
-                if recovered != result["vanity_address"] or not ref.mask_match(ref.address(point), mask):
-                    raise ValueError("Buyer key does not match the delivered address.")
-                result["buyer_key_verified"] = True
-        return result
+        if record["state"]["status"] != "paid":
+            return result, None
+        scalar = int(record["state"]["scalar"], 16)
+        point = ref.add(ref.decode(bytes.fromhex(record["buyer"])), ref.multiply(scalar))
+        address = ref.address(point)
+        result["vanity_address"] = "0x" + address.hex()
+        job = self.jobs.get(ident, {})
+        if "used_offset" in job:
+            if int(job["used_offset"], 16) != scalar:
+                return result, None
+            key = job["recovered_key"]
+        elif "buyer_secret" in job:
+            combined = (int(job["buyer_secret"], 16) + scalar) % ref.N
+            key = f"{combined:064x}"
+        else:
+            return result, None
+        mask = job["pattern"] if job["kind"] == "prefix" else job["pattern"].rjust(40, "?")
+        if self.sign("public", key)["address"] != result["vanity_address"] or not ref.mask_match(address, mask):
+            raise ValueError("Buyer key does not match the delivered address.")
+        result["buyer_key_verified"] = True
+        return result, key
 
     def claim(self, ident, match):
         timeout = time.monotonic() + self.context.timeout

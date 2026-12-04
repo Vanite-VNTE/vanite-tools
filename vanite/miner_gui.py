@@ -692,7 +692,8 @@ class MinerWindow:
             self.root.clipboard_clear()
             self.root.clipboard_append(str(public_file))
             messagebox.showinfo("Request created", f"Share {public_file} for the approved mask {opts.mask}.\n\n"
-                                "The public file path was copied. Keep the request folder for recovery.", parent=self.root)
+                                "The public file path was copied. Keep the original folder private for recovery. "
+                                "Create a fresh request for each additional address.", parent=self.root)
         except (OSError, ValueError) as exc:
             messagebox.showerror("Could not create request", str(exc), parent=self.root)
 

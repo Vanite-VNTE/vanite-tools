@@ -76,6 +76,89 @@ class ParticipantTest(unittest.TestCase):
             self.wallet.open("prefix", "b", self.wallet.coin, 6, allow_short_lifetime=True)
         self.assertEqual(len(self.wallet.jobs), 2)
 
+    def test_repeated_postings_use_distinct_buyer_points(self):
+        with patch.object(self.wallet, "include"), patch.object(self.wallet, "show"):
+            for _ in range(2):
+                self.wallet.open("prefix", "e", self.wallet.coin, 16)
+        jobs = list(self.wallet.jobs.values())
+        self.assertEqual(len(jobs), 2)
+        points = [sdk_tx.decode(job["open_wire"])[4][:33].hex() for job in jobs]
+        self.assertNotEqual(points[0], points[1])
+        participant = self.wallet.account("participant")
+        self.assertNotIn(participant["public"], points)
+        with patch.object(self.wallet, "include") as submit:
+            for used in (participant["secret"], jobs[0]["buyer_secret"]):
+                with patch("vanite.ledger.secret", return_value=used), self.assertRaisesRegex(ValueError, "fresh key"):
+                    self.wallet.open("suffix", "e", self.wallet.coin, 16)
+            submit.assert_not_called()
+
+    def paid_request(self):
+        # With this test buyer key, offsets 1 and 38 both satisfy the approved prefix.
+        with patch("vanite.ledger.secret", return_value=f"{5:064x}"), patch.object(self.wallet, "include"), \
+                patch.object(self.wallet, "show"):
+            self.wallet.open("prefix", "e", self.wallet.coin, 16)
+        self.wallet.save()
+        ident = self.wallet.data["latest"]
+        buyer = sdk_tx.decode(self.wallet.jobs[ident]["open_wire"])[4][:33].hex()
+        return ident, {"buyer": buyer, "kind": "prefix", "pattern": "e", "amount": self.wallet.coin,
+                       "state": {"status": "paid", "scalar": f"{1:064x}"}}
+
+    def test_recovery_keeps_one_address_after_export_failure_restart_and_a_different_receipt(self):
+        ident, paid = self.paid_request()
+        with patch.object(self.wallet, "record", return_value=paid):
+            shown = self.wallet.show(ident)
+            self.assertTrue(shown["buyer_key_verified"])
+            self.assertNotIn(f"{6:064x}", json.dumps(shown))
+            original = shown["vanity_address"]
+            with patch("vanite.ledger.publish_private", side_effect=OSError("export interrupted")), \
+                    self.assertRaisesRegex(OSError, "export interrupted"):
+                self.wallet.recover(ident)
+        saved_job = json.loads(self.wallet.path.read_bytes())["jobs"][ident]
+        self.assertNotIn("buyer_secret", saved_job)
+        self.assertEqual(saved_job["used_address"], original)
+        export = self.source / ("buyer-" + ident[2:] + ".json")
+        self.assertFalse(export.exists())
+
+        wallet = Wallet(self.genesis, context=self.wallet.context, participant_key=self.wallet.account("participant")["secret"])
+        replacement = {**paid, "state": {"status": "paid", "scalar": f"{38:064x}"}}
+        with patch.object(wallet, "record", return_value=replacement):
+            public = wallet.show(ident)
+            self.assertTrue(public["vanity_address"].startswith("0xe"))
+            self.assertNotEqual(public["vanity_address"], original)
+            self.assertNotIn("buyer_key_verified", public)
+            self.assertEqual(wallet.recover(ident)["address"], original)
+            self.assertEqual(json.loads(export.read_bytes()), {"address": original, "private_key": f"{6:064x}"})
+            export.rename(self.root / "first-export.json")
+            self.assertEqual(wallet.recover(ident)["address"], original)
+            self.assertEqual(export.read_bytes(), (self.root / "first-export.json").read_bytes())
+        with patch("vanite.ledger.secret", return_value=f"{5:064x}"), patch.object(wallet, "include") as submit, \
+                self.assertRaisesRegex(ValueError, "fresh key"):
+            wallet.open("prefix", "e", wallet.coin, 16)
+        submit.assert_not_called()
+
+    def test_earlier_v3_export_is_preserved_before_recording_a_choice(self):
+        ident, paid = self.paid_request()
+        export = self.source / ("buyer-" + ident[2:] + ".json")
+        with patch.object(self.wallet, "record", return_value=paid):
+            address = self.wallet.show(ident)["vanity_address"]
+        previous = json.dumps({"address": address, "private_key": f"{6:064x}"}, indent=2).encode()
+        export.write_bytes(previous)
+        journal = self.wallet.path.read_bytes()
+        replacement = {**paid, "state": {"status": "paid", "scalar": f"{38:064x}"}}
+        with patch.object(self.wallet, "record", return_value=replacement):
+            for destination in (None, self.root / "another.json"):
+                with self.assertRaisesRegex(ValueError, "existing export differs"):
+                    self.wallet.recover(ident, destination)
+        self.assertEqual(self.wallet.path.read_bytes(), journal)
+        with patch.object(self.wallet, "record", return_value=paid):
+            with patch.object(self.wallet, "save", side_effect=OSError("journal interrupted")), \
+                    self.assertRaisesRegex(OSError, "journal interrupted"):
+                self.wallet.recover(ident)
+            self.assertIn("buyer_secret", self.wallet.jobs[ident])
+            self.assertEqual(self.wallet.recover(ident)["address"], address)
+        self.assertEqual(export.read_bytes(), previous)
+        self.assertNotIn("buyer_secret", json.loads(self.wallet.path.read_bytes())["jobs"][ident])
+
     def test_pruned_paid_bounty_uses_reincluded_opening_on_current_branch(self):
         with patch.object(self.wallet, "include"), patch.object(self.wallet, "show"):
             self.wallet.open("prefix", "a", self.wallet.coin, 8)

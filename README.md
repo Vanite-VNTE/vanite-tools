@@ -47,7 +47,7 @@ vanite-miner --backend cpu
 vanite-miner --backend gpu --device 0 --bounty 0x<opening-id>
 ~~~
 
-Block-only mining needs no address pattern. The GPU checks both predicates when a bounty is selected. The GUI marketplace lists and pages through jobs, shows the buyer's pattern and expiry, and lets the finder save a match and claim it. Use Ctrl+C to stop the command-line miner. `--recipient` sets the block reward address. Bounty payouts always use the finder account bound in the signed reservation.
+Block-only mining needs no address pattern. The GPU checks both predicates when a bounty is selected. The GUI marketplace lists and pages through jobs, shows the buyer's pattern and expiry, and lets the finder save a match and claim it. Use Ctrl+C to stop the command-line miner. `--recipient` sets the block reward address. Bounty payouts use the finder account bound to the work and the signed claim.
 
 With `--gui`, explicit `--rpc`, `--backend`, `--device` and `--recipient` override saved settings. Use `--prefix HEX` for a personal search or `--bounty ID` to select an open bounty on the chosen node. Review the settings and press **Start mining**.
 
@@ -76,6 +76,8 @@ vanite-wallet resume
 Amounts are in VNTE with eight decimal places. A signed SDK transaction pays a weight and length fee. The wallet approves at most one VNTE per transaction. An opening locks at least one VNTE for 6–1,440 blocks. Reference finders allow three opening confirmations and three blocks of inclusion margin. The standard wallet recommends at least seven blocks. The `post --allow-short-lifetime` option accepts a six-block listing. A single signed claim pays the finder and records the buyer's offset. The scalar becomes public when broadcast. Payment follows the selected PoW chain.
 
 The runtime automatically refunds due bounties in bounded batches. `vanite-wallet refund ID` can settle a due record immediately upon inclusion. `recover ID` uses the buyer's journal and archive state to recover an address after pruning. `show ID --at BLOCK_HASH` reads an archived record.
+
+The desktop and CLI generate a fresh buyer key for every bounty you post. The first time you recover a paid bounty, the wallet saves the verified address in its journal before exporting the spending key. Recovering again returns that same address, even if you move the exported file or the chain later selects another receipt. Resume an interrupted posting from the same wallet. Post a new bounty for each additional address. Keep one active copy of the wallet when restoring a backup made before recovery.
 
 A direct request delivers one address. Personal mining creates a new buyer secret for each result. Backups include delivered personal keys and leave unfinished requests on their originating computer. Keep one authoritative copy of a friend's private request. Two independently restored copies of an unused split key could accept different receipts. If a v2 request directory contains several `vanity-*.hex` exports, exposure of one final key and the corresponding offset can compromise other addresses from that request.
 

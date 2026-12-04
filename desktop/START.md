@@ -15,7 +15,8 @@ backup. Your working keys are private files on disk. Each direct request has a s
 The **Miner** tab mines blocks to your active wallet or a reward address you
 choose. You can search for a prefix or suffix for yourself or a friend while
 mining. In **Bounties**, you can browse, post, search, claim and recover keys
-for paid listings. Turn on **Include paid and expired** to browse closed
-listings.
+for paid listings. Each posting creates a fresh buyer key. Recovering a bounty
+again returns the first address you recovered from it. Post a new bounty for
+another address. Turn on **Include paid and expired** to browse closed listings.
 
 See the local testnet-v3 node README for build and startup instructions.

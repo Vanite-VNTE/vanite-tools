@@ -152,7 +152,7 @@ class BountyMarket:
         state = self.vault / ("0x" + self.node.chain_id.hex() + ".json")
         if state.exists():
             jobs = json.loads(state.read_bytes())["jobs"]
-            ids.update(ident for ident, job in jobs.items() if (not buyers_only or job.get("buyer_secret"))
+            ids.update(ident for ident, job in jobs.items() if (not buyers_only or job.get("buyer_secret") or job.get("recovered_key"))
                        and (not matches_only or job.get("offset")))
         return sorted(ids)
 
@@ -201,8 +201,7 @@ class BountyMarket:
             if action == "show":
                 return wallet.show(wallet.ident(ident))
             if action == "recover":
-                return wallet.recover(wallet.ident(ident), self.vault / ("buyer-" + rpc_hash(ident).hex() + ".json"),
-                                      reuse_verified=True)
+                return wallet.recover(wallet.ident(ident))
             if pending:
                 raise ValueError("Use Resume transaction before starting another wallet action.")
             if action == "send":

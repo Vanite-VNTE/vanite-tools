@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from vanite import keys, protocol, settings
+from vanite import keys, protocol, settings, wallet_files
 from vanite.bounty_market import Bounty, BountyMarket, SearchTarget
 from vanite.ledger import Wallet
 from vanite.mining_session import Options, run_session
@@ -40,7 +40,13 @@ class LocalV3Test(unittest.TestCase):
                 payment = buyer.transact("send", destination="0x" + finder_address, amount="2")
                 self.assertGreater(payment["fee"], 0)
                 self.assertEqual(node.rpc("vanity_account", "0x" + finder_address, None)["free"], 200_000_000)
-                opened = buyer.transact("post", kind="prefix", pattern="a", amount="3", lifetime=32)
+                with patch.object(Wallet, "pause", side_effect=ValueError("paused opening")), \
+                        self.assertRaisesRegex(ValueError, "paused opening"):
+                    buyer.transact("post", kind="prefix", pattern="a", amount="3", lifetime=32)
+                opening_id, = buyer.local_ids(buyers_only=True)
+                mine()
+                buyer.transact("resume")
+                opened = buyer.transact("show", ident=opening_id)
                 self.assertEqual(opened["state"]["status"], "open")
                 job = Bounty.from_record(opened["id"], opened)
                 target = SearchTarget()
@@ -77,6 +83,7 @@ class LocalV3Test(unittest.TestCase):
                 self.assertEqual(paid["vanity_address"], "0x"+address.hex())
                 self.assertEqual(node.rpc("vanity_account", "0x"+buyer_address, None)["held"], 0)
                 unpaid = buyer.transact("post", kind="suffix", pattern="f", amount="1", lifetime=6, allow_short_lifetime=True)
+                self.assertNotEqual(opened["buyer"], unpaid["buyer"])
                 while node.tip()["height"] < max(unpaid["refund"], opened["refund"]):
                     mine()
                 self.assertIsNone(node.rpc("vanity_bounty", opened["id"], None))
@@ -86,6 +93,15 @@ class LocalV3Test(unittest.TestCase):
                 self.assertEqual(recovered["address"], "0x"+address.hex())
                 final = int(json.loads(Path(recovered["saved"]).read_bytes())["private_key"], 16)
                 self.assertEqual(protocol.address(keys.public_from_secret(final)), address)
+                Path(recovered["saved"]).rename(Path(temp) / "moved-export.json")
+                chain = LOCAL_V3.chain_id.hex()
+                backup = Path(temp) / "buyer.backup"
+                wallet_files.backup_wallet(buyer.directory, chain, backup, "local-test-backup")
+                restored = BountyMarket(LOCAL_V3, LOCAL_V3.default_rpc, Path(temp) / "restored")
+                wallet_files.restore_wallet(backup, restored.directory, chain, "local-test-backup")
+                self.assertIn(job.ident, restored.local_ids(buyers_only=True))
+                delivered = restored.transact("recover", ident=job.ident)
+                self.assertEqual(Path(delivered["saved"]).read_bytes(), (Path(temp) / "moved-export.json").read_bytes())
 
                 from contextlib import closing
                 from web import data

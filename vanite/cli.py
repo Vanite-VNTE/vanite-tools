@@ -30,7 +30,7 @@ def wallet():
     commands = parser.add_subparsers(dest="action")
     for name in ("address", "status", "resume", "list"):
         commands.add_parser(name)
-    request = commands.add_parser("create-request", help="create an offline split-key vanity request")
+    request = commands.add_parser("create-request", help="create a fresh offline request for one vanity address")
     request.add_argument("request_directory", type=Path, help="new private directory for the owner's request")
     patterns = request.add_mutually_exclusive_group(required=True)
     patterns.add_argument("--prefix", help="owner-approved hex prefix or mask")
@@ -44,7 +44,8 @@ def wallet():
     send = commands.add_parser("send")
     send.add_argument("destination")
     send.add_argument("amount", help="amount in VNTE")
-    post = commands.add_parser("post")
+    post = commands.add_parser("post", help="post a bounty with a fresh buyer key",
+                               description="Post a bounty with a fresh private request for one vanity address.")
     post.add_argument("kind", choices=("prefix", "suffix"))
     post.add_argument("pattern")
     post.add_argument("amount", help="bounty principal in VNTE")

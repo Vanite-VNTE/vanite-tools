@@ -284,7 +284,7 @@ class MarketplacePane(ttk.Frame):
         self.wallet_status.set("Waiting for the selected chain. Mining can continue.")
         def done(result):
             if action == "recover":
-                self.wallet_status.set(f"Buyer key saved to {result['saved']}")
+                self.wallet_status.set(f"Recovered {result['address']}. Buyer key saved to {result['saved']}")
             else:
                 self.wallet_status.set(f"Bounty {result['id'][:16]}… is {result['state']['status']}.")
             self.refresh(ident=result.get("id") or fields.get("ident"))
@@ -346,7 +346,8 @@ class MarketplacePane(ttk.Frame):
             if not messagebox.askokcancel(
                 "Confirm bounty",
                 f"Lock {amount.get().strip()} test VNTE for a {kind.get()} match of {value} "
-                f"for {count:,} blocks?\n\nMaximum opening fee  1 test VNTE.",
+                f"for {count:,} blocks?\n\nYour wallet creates a fresh private request for one vanity address.\n"
+                "Maximum opening fee  1 test VNTE.",
                 parent=dialog,
             ):
                 return
