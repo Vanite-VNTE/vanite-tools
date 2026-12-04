@@ -94,7 +94,17 @@ def lookup(db, node, kind, value, meta):
         return found[0]
     bounty = node.state("vanity_bounty", value, meta["hash"])
     if bounty is None:
+        opened = db.execute("SELECT height,lifetime FROM txs WHERE bounty=? AND kind='Open bounty' LIMIT 1", (value,)).fetchone()
+        if opened:
+            refund = opened["height"] + opened["lifetime"]
+            if meta["height"] >= refund:
+                anchor = db.execute("SELECT hash FROM blocks WHERE height=?", (refund-1,)).fetchone()
+                if anchor:
+                    bounty = node.state("vanity_bounty", value, anchor["hash"])
+    if bounty is None:
         raise PageError(404, "This bounty does not exist at the indexed block.")
+    if bounty["state"]["status"] == "open" and meta["height"] >= bounty["refund"]:
+        bounty = {**bounty, "state": {"status": "expired"}}
     return dict(id=value, kind=bounty["kind"], pattern=bounty["pattern"], amount=str(bounty["amount"]),
                 status=bounty["state"]["status"], opening=bounty["opening"], refund=bounty["refund"],
                 funder=bounty["funder"], at=meta["height"],

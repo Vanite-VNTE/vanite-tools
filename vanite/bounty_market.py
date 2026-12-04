@@ -1,17 +1,16 @@
 """Read SDK bounty listings and use the participant wallet for local finder and buyer actions."""
 from dataclasses import dataclass
-from hashlib import blake2b, sha256
+from hashlib import blake2b
 import json
 from pathlib import Path
 import re
-import secrets
 import threading
 
 from .ledger import MIN_SEARCH_BLOCKS
 from . import protocol as ref
 from . import settings, transport
 from .ownership import FileLease
-from .sdk_mining import SdkMiningNode, _compact, rpc_hash
+from .sdk_mining import LOCAL_V3, SdkMiningNode, rpc_hash
 
 # FRAME Twox128("Bounties") for both the pallet name and the storage map name.
 STORAGE_PREFIX = "0x" + "a37f719efab16103103a0c8c2c784ce1" * 2
@@ -40,7 +39,7 @@ class Bounty:
         for value in (item.amount, item.opening, item.refund):
             ref.uint(value, 64)
         if (item.kind not in ("prefix", "suffix") or not re.fullmatch(r"[0-9a-f]{1,40}", item.pattern)
-                or item.status not in ("open", "reserved", "paid", "expired") or item.amount < 1
+                or item.status not in ("open", "paid", "expired") or item.amount < 1
                 or item.refund <= item.opening):
             raise ValueError("Invalid on-chain bounty record.")
         return item
@@ -63,13 +62,6 @@ def coins(atoms):
 
 def desktop_sign(op, key, **args):
     """The SDK wallet's signer interface, using local libsecp256k1 on Windows."""
-    if op == "encode":
-        wire = bytes.fromhex(args["wire"])
-        if len(wire) > 512:
-            raise ValueError("Bounty transaction exceeds the runtime limit.")
-        # General v5, extension version 0, Bounties::submit, SCALE bounded byte vector.
-        body = b"\x45\x00\x02\x00" + _compact(len(wire)) + wire
-        return "0x" + (_compact(len(body)) + body).hex()
     from coincurve import PrivateKey
     secret = PrivateKey(bytes.fromhex(key))
     public = secret.public_key.format()
@@ -77,13 +69,7 @@ def desktop_sign(op, key, **args):
         return {"public": public.hex(), "address": "0x" + ref.address(ref.decode(public)).hex()}
     if op == "sign":
         payload = bytes.fromhex(args["payload"])
-        signature = secret.sign(sha256(payload).digest(), hasher=None)
-        return (payload + bytes([len(signature)]) + signature).hex()
-    if op == "reservation":
-        ident = bytes.fromhex(args["id"])
-        message = b"VanityPoW/bounty-v1/reservation\0" + bytes.fromhex(args["chain"]) + ident + bytes.fromhex(args["finder"]) + public
-        proof = secret.sign_schnorr(sha256(message).digest(), aux_randomness=secrets.token_bytes(32))
-        return (ident + public + proof).hex()
+        return secret.sign_recoverable(blake2b(payload, digest_size=32).digest(), hasher=None).hex()
     raise ValueError("Unknown wallet signing operation.")
 
 
@@ -110,6 +96,9 @@ class SearchTarget:
 class BountyMarket:
     def __init__(self, network, url, directory):
         self.node = SdkMiningNode(url, network.chain_id)
+        # Only the operator's validating full node may receive a signed wallet action.
+        # Its fixed loopback endpoint is independent of the mining and listing URL.
+        self.wallet_node = SdkMiningNode(LOCAL_V3.default_rpc, network.chain_id)
         self.directory = Path(directory)
         self.vault = settings.wallet_directory(self.directory) / "bounties" / network.chain_id.hex()
 
@@ -147,7 +136,7 @@ class BountyMarket:
     def match_file(self, ident):
         return self.vault / ("match-" + rpc_hash(ident).hex() + ".json")
 
-    def save_match(self, job, offset, address):
+    def save_match(self, job, offset, address, preheader, counter):
         # The scalar stays in the owner's wallet tree, out of personal vanity receipts.
         settings.local_wallet(self.directory)
         self.vault.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -155,25 +144,25 @@ class BountyMarket:
         with FileLease(path, wait=3):
             if not path.exists():
                 from .mining import _atomic_json
-                _atomic_json(path, {"offset": f"{offset:064x}", "address": address})
+                _atomic_json(path, {"offset": f"{offset:064x}", "address": address,
+                                    "preheader": preheader.hex(), "counter": counter})
 
-    def local_ids(self, *, matches_only=False):
-        ids = {"0x" + p.stem[6:] for p in self.vault.glob("match-*.json")}
+    def local_ids(self, *, matches_only=False, buyers_only=False):
+        ids = set() if buyers_only else {"0x" + p.stem[6:] for p in self.vault.glob("match-*.json")}
         state = self.vault / ("0x" + self.node.chain_id.hex() + ".json")
         if state.exists():
             jobs = json.loads(state.read_bytes())["jobs"]
-            ids.update(ident for ident, job in jobs.items() if not matches_only or job.get("offset"))
+            ids.update(ident for ident, job in jobs.items() if (not buyers_only or job.get("buyer_secret"))
+                       and (not matches_only or job.get("offset")))
         return sorted(ids)
 
     def transact(self, action, *, ident=None, cancel=None, **fields):
         from .ledger import Wallet, WalletContext, parse_coins
-        self.node.ready()
-        genesis = "0x" + self.node.chain_id.hex()
-        # Check the local extrinsic encoding on harmless bytes before signing anything.
-        version = self.node.rpc("state_getRuntimeVersion", self.node.tip()["hash"])
-        if (version["specName"] != "vanitypow-sdk-dev" or version["specVersion"] != 2
-                or version["transactionVersion"] != 1
-                or self.node.rpc("vanity_encodeTransaction", "00") != desktop_sign("encode", None, wire="00")):
+        node = self.wallet_node
+        node.ready()
+        genesis = "0x" + node.chain_id.hex()
+        version = node.rpc("state_getRuntimeVersion", node.tip()["hash"])
+        if (version.get("specName"), version.get("specVersion"), version.get("transactionVersion")) != ("vanite-testnet-v3", 3, 3):
             raise ValueError("This runtime uses a different transaction format.")
         address, key_file = settings.local_wallet(self.directory)
         if fields.get("expected_address", "0x" + address) != "0x" + address:
@@ -181,12 +170,12 @@ class BountyMarket:
         self.vault.mkdir(mode=0o700, parents=True, exist_ok=True)
         def wallet_rpc(method, *params):
             try:
-                return self.node.rpc(method, *params)
+                return node.rpc(method, *params)
             except ValueError:
                 if method == "author_submitExtrinsic":
                     raise ValueError("The node rejected the signed transaction. Check pending actions and the wallet balance.") from None
                 raise
-        context = WalletContext(self.vault, wallet_rpc, self.node.tip, desktop_sign, cancel=cancel)
+        context = WalletContext(self.vault, wallet_rpc, node.tip, desktop_sign, cancel=cancel)
         with FileLease(self.vault / "transactions", busy_message="Another wallet action is already running."):
             local_key = transport.decode(key_file.read_bytes())["private_key"]
             wallet = Wallet(genesis, context=context, participant_key=local_key)
@@ -206,9 +195,11 @@ class BountyMarket:
             if action == "resume":
                 if not pending:
                     raise ValueError("There is no pending signed transaction.")
-                return wallet.include_remote(pending["wire"], pending.get("reveal"))
+                return wallet.include_remote(pending["wire"], pending.get("claim"))
             if action == "status":
                 return wallet.status()
+            if action == "show":
+                return wallet.show(wallet.ident(ident))
             if action == "recover":
                 return wallet.recover(wallet.ident(ident), self.vault / ("buyer-" + rpc_hash(ident).hex() + ".json"),
                                       reuse_verified=True)
@@ -219,26 +210,23 @@ class BountyMarket:
             if action == "post":
                 return wallet.open(fields["kind"], fields["pattern"], parse_coins(fields["amount"], wallet.decimals),
                                    fields["lifetime"], allow_short_lifetime=fields.get("allow_short_lifetime", False))
+            if action == "refund":
+                return wallet.refund(wallet.ident(ident))
             if action != "claim":
                 raise ValueError("Unknown marketplace action.")
             ident = wallet.ident(ident)
-            record = wallet.record(ident, self.node.tip())
+            record = wallet.record(ident, node.tip())
             if record["state"]["status"] == "paid":
                 return self._paid_receipt(wallet.show(ident), address)
             if record["state"]["status"] == "expired":
                 raise ValueError("The bounty expired and its reward was refunded.")
-            offset = wallet.jobs.get(ident, {}).get("offset")
-            if not offset:
-                match = self.match_file(ident)
-                if not match.is_file():
-                    raise ValueError("Search this bounty to save a matching offset first.")
-                offset = json.loads(match.read_bytes())["offset"]
-            fees = 2 if record["state"]["status"] == "open" else 1
-            balance = wallet_rpc("vanity_account", "0x" + address, None)
-            if balance["free"] < fees * wallet.coin:
-                raise ValueError(f"Fund the local finder wallet 0x{address} with {fees} test VNTE for fees.")
-            wallet.reserve(ident, found_offset=offset)
-            return self._paid_receipt(wallet.reveal(ident, advance=True), address)
+            approved = fields.get("approved")
+            if approved is not None and Bounty.from_record(ident, record) != approved:
+                raise ValueError("The validating node reports different bounty terms. Review them before claiming.")
+            match = self.match_file(ident)
+            if not match.is_file():
+                raise ValueError("Search this bounty to save a finder-bound match first.")
+            return self._paid_receipt(wallet.claim(ident, json.loads(match.read_bytes())), address)
 
     @staticmethod
     def _paid_receipt(receipt, address):

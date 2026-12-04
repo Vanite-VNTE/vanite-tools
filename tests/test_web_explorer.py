@@ -5,8 +5,9 @@ import unittest
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from vanite import protocol
-from vanite.sdk_mining import PUBLIC_V2, _compact
+from vanite import protocol, sdk_tx
+from vanite.bounty_market import desktop_sign
+from vanite.sdk_mining import LOCAL_V3, _compact
 from web.chain import GENESIS, GENESIS_TIME, Index, connect, decode_tx
 from web.server import Explorer
 
@@ -15,12 +16,15 @@ def ident(label):
     return "0x" + hashlib.sha256(label.encode()).hexdigest()
 
 
+def signed(call):
+    key = "01".zfill(64)
+    sender = bytes.fromhex(desktop_sign("public", key)["address"][2:])
+    return sdk_tx.sign(call, key, sender, LOCAL_V3.chain_id, {"height": 0, "hash": GENESIS}, 0, desktop_sign)
+
+
 def transfer():
-    key = protocol.encode(protocol.G)
-    wire = (protocol.TRANSFER_DOMAIN + PUBLIC_V2.chain_id + key + bytes.fromhex("ef"*20) +
-            (99_123_456).to_bytes(8,"big") + (100_000_000).to_bytes(8,"big") + bytes(8))
-    body = bytes.fromhex("45000200") + _compact(len(wire)) + wire
-    return "0x" + (_compact(len(body)) + body).hex(), "0x"+hashlib.sha256(wire).hexdigest()
+    raw = signed(bytes([2,0]) + bytes.fromhex("ef"*20) + (99_123_456).to_bytes(8,"little"))
+    return raw, "0x" + sdk_tx.digest(bytes.fromhex(raw[2:])).hex()
 
 
 class Chain:
@@ -43,6 +47,8 @@ class Chain:
             return self.hashes[args[0]] if 0 <= args[0] < len(self.hashes) else None
         if method == "chain_getBlock":
             return {"block":self.blocks[args[0]]}
+        if method == "vanity_outcomes":
+            return [(i, True, 1234) for i, _ in enumerate(self.blocks[args[0]]["extrinsics"])]
         if method == "system_health":
             return {"peers":1,"isSyncing":False}
         if method == "vanity_issuance":
@@ -62,6 +68,7 @@ class WebExplorerTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.node = Chain()
         self.index = Index(Path(temp.name)/"chain.sqlite3", self.node)
+        self.explorer = Explorer(self.index)
         self.db = connect(self.index.path)
         self.addCleanup(self.db.close)
         self.raw, self.native = transfer()
@@ -69,12 +76,12 @@ class WebExplorerTest(unittest.TestCase):
         self.node.add(ident("two"))
         self.index.step(self.db)
 
-    def fetch(self, url, method="GET"):
+    def fetch(self, url, method="GET", peer="127.0.0.1", forwarded=""):
         parts = urlsplit(url)
         reply = {}
         def begin(status, headers):
             reply.update(status=int(status.split()[0]), headers=dict(headers))
-        reply["body"] = b"".join(Explorer(self.index)({"PATH_INFO":parts.path,"QUERY_STRING":parts.query,"REQUEST_METHOD":method},begin))
+        reply["body"] = b"".join(self.explorer({"REMOTE_ADDR":peer,"HTTP_X_FORWARDED_FOR":forwarded,"PATH_INFO":parts.path,"QUERY_STRING":parts.query,"REQUEST_METHOD":method},begin))
         return reply
 
     def test_transaction_aliases_and_precision(self):
@@ -95,23 +102,27 @@ class WebExplorerTest(unittest.TestCase):
 
     def test_bounty_opening_id_is_both_a_transaction_and_a_bounty(self):
         key = protocol.encode(protocol.G)
-        signed = (protocol.BOUNTY_TRANSACTION_DOMAIN + PUBLIC_V2.chain_id + b"\x01" + key +
-                  (100000000).to_bytes(8,"big") + bytes(8) + key + b"\x01\x00\x03abc" +
-                  (500000000).to_bytes(8,"big") + (1000).to_bytes(4,"big"))
-        body = bytes.fromhex("45000200") + _compact(len(signed)) + signed
-        encoded = "0x" + (_compact(len(body)) + body).hex()
+        body = key + bytes([1]) + _compact(3) + b"abc" + (500000000).to_bytes(8,"little") + (1000).to_bytes(4,"little")
+        encoded = signed(bytes([2,1]) + body)
         self.node.add(ident("opening"), [encoded])
         self.index.step(self.db)
-        opening = "0x"+hashlib.sha256(signed).hexdigest()
+        sender, nonce, _, _, _ = sdk_tx.decode(encoded)
+        opening = sdk_tx.bounty_id(LOCAL_V3.chain_id, sender, body, nonce)
         choices = json.loads(self.fetch("/api/search?q="+opening)["body"])
         self.assertEqual({m["type"] for m in choices["matches"]},{"Transaction","Bounty"})
         job, = json.loads(self.fetch("/api/bounties")["body"])["items"]
         self.assertEqual((job["pattern"],job["bounty"],job["lifetime"]),("abc",opening,1000))
-        for tag, name in [(2,"Reserve bounty"),(3,"Reveal bounty")]:
-            wire = protocol.BOUNTY_TRANSACTION_DOMAIN+PUBLIC_V2.chain_id+bytes([tag])+key+bytes(16)+bytes.fromhex(opening[2:])
-            call = bytes.fromhex("45000200")+_compact(len(wire))+wire
-            row = decode_tx(4,0,"0x"+(_compact(len(call))+call).hex())
+        for tag, name in [(2,"Claim bounty"),(3,"Refund bounty")]:
+            row = decode_tx(4,0,signed(bytes([2,tag])+bytes.fromhex(opening[2:])))
             self.assertEqual((row[4],row[10]),(name,opening))
+
+    def test_state_lookup_allowance_is_per_client(self):
+        for i in range(6):
+            self.assertEqual(self.fetch(f"/api/address/0x{i:040x}", peer="192.0.2.1")["status"], 200)
+        for path in ["/address/0x"+"ef"*20, "/api//address/0x"+"ef"*20, "/api//bounty/0x"+"ab"*32]:
+            self.assertEqual(self.fetch(path, peer="192.0.2.1", forwarded="192.0.2.3")["status"], 429)
+        self.assertEqual(self.fetch("/api/address/0x"+"ab"*20, peer="192.0.2.2")["status"], 200)
+        self.assertEqual(self.fetch("/api/block/0", peer="192.0.2.1")["status"], 200)
 
     def test_pagination_search_and_read_only_surface(self):
         for i in range(3,27):

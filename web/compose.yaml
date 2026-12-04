@@ -12,9 +12,10 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=16m
     environment:
-      VANITE_RPC: ${VANITE_RPC:-http://node:9944}
+      VANITE_TRUSTED_PROXY: ${VANITE_TRUSTED_PROXY:?set the ingress proxy IP that replaces forwarded client headers}
+      VANITE_RPC: ${VANITE_RPC:-http://node:9946}
     volumes:
-      - index:/var/lib/vanite-explorer
+      - index-v3:/var/lib/vanite-explorer
     networks:
       node: {}
       ingress:
@@ -25,7 +26,7 @@ services:
         max-size: 5m
         max-file: "2"
 volumes:
-  index: {}
+  index-v3: {}
 networks:
   node:
     external: true

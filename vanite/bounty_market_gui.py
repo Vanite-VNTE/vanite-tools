@@ -150,10 +150,13 @@ class MarketplacePane(ttk.Frame):
                 head = market.node.tip()
                 ids = [ident] if ident else market.local_ids()
                 jobs = []
+                owned = set(market.local_ids(buyers_only=True))
                 for key in ids:
                     if self.cancel.is_set():
                         break
                     record = market.node.rpc("vanity_bounty", key, head["hash"])
+                    if record is None and key in owned:
+                        record = market.transact("show", ident=key, cancel=self.cancel)
                     if record is not None:
                         jobs.append(Bounty.from_record(key, record))
                 cursor = None
@@ -162,14 +165,18 @@ class MarketplacePane(ttk.Frame):
                 for _ in range(4):
                     head, jobs, cursor = market.page(head, cursor)
                     if not include_closed:
-                        jobs = [job for job in jobs if job.status in ("open", "reserved")]
+                        jobs = [job for job in jobs if job.status == "open"]
                     if jobs or not cursor or self.cancel.is_set():
                         break
             if mine and not ident and not include_closed:
-                jobs = [job for job in jobs if job.status in ("open", "reserved")]
+                jobs = [job for job in jobs if job.status == "open"]
             address, _ = settings.local_wallet(market.directory)
-            balance = market.node.rpc("vanity_account", "0x" + address, head["hash"])
-            return head, jobs, cursor, address, balance["free"], set(market.local_ids(matches_only=True))
+            try:
+                wallet_head = market.wallet_node.tip()
+                free = market.wallet_node.rpc("vanity_account", "0x" + address, wallet_head["hash"])["free"]
+            except (OSError, ValueError):
+                free = None
+            return head, jobs, cursor, address, free, set(market.local_ids(matches_only=True))
         def display(result):
             head, jobs, cursor, address, free, matches = result
             selected = self.table.selection()
@@ -196,7 +203,8 @@ class MarketplacePane(ttk.Frame):
                 count = ("1 listing" if len(jobs) == 1 else f"{len(jobs)} listings") if jobs else "No bounties in this view"
             if ident and jobs:
                 count = f"Showing bounty {ident[:14]}…"
-            self.summary.set(f"{count} at block {head['height']:,}. Finder balance {coins(free)} test VNTE.")
+            funds = f"Finder balance {coins(free)} test VNTE." if free is not None else "Local finder balance unavailable."
+            self.summary.set(f"{count} at block {head['height']:,}. {funds}")
         if self.run_task("read", read, display):
             self.mine_only.state(["disabled"])
             self.closed_toggle.state(["disabled"])
@@ -236,7 +244,7 @@ class MarketplacePane(ttk.Frame):
             self.activity.set(str(exc))
             return
         if saved:
-            self.activity.set("A match is already saved. Choose Claim match to reserve it.")
+            self.activity.set("A match is already saved. Choose Claim match to submit it.")
             return
         self.activity.set(f"Selected {job.kind} {job.pattern} for {coins(job.amount)} test VNTE.")
         if self.window.thread:
@@ -294,13 +302,12 @@ class MarketplacePane(ttk.Frame):
         if not saved:
             self.wallet_status.set("Search this bounty with the miner to save a match first.")
             return
-        if job.status not in ("open", "reserved"):
+        if job.status != "open":
             self.wallet_status.set(f"This bounty is {job.status}.")
             return
         if messagebox.askokcancel("Claim bounty", f"Claim {coins(job.amount)} test VNTE for {job.kind} {job.pattern}?\n\n"
-                f"Finder wallet  {self.address}\nReservation and delivery cost one test VNTE each. "
-                "Delivery waits for three confirmations and time before refund.", parent=self):
-            self.transact("claim", ident=job.ident)
+                f"Finder wallet  {self.address}\nMaximum SDK fee  1 test VNTE.", parent=self):
+            self.transact("claim", ident=job.ident, approved=job)
 
     def recover(self):
         job = self.selected()
@@ -315,7 +322,7 @@ class MarketplacePane(ttk.Frame):
         form = ttk.Frame(dialog, padding=14)
         form.pack(fill="both", expand=True)
         kind, pattern, amount, lifetime = [tk.StringVar(dialog, s) for s in ("prefix", "", "", "720")]
-        message = tk.StringVar(dialog, f"Posting costs 1 test VNTE and locks the reward. Use {MIN_SEARCH_BLOCKS}–1,440 "
+        message = tk.StringVar(dialog, f"Posting costs up to 1 test VNTE and locks the reward. Use {MIN_SEARCH_BLOCKS}–1,440 "
                                "blocks to give finders time to search and deliver.")
         for i, (name, var) in enumerate((("Match type", kind), ("Hex pattern", pattern), ("Reward in test VNTE", amount),
                                          ("Lifetime in blocks", lifetime))):
@@ -331,15 +338,15 @@ class MarketplacePane(ttk.Frame):
                 count = int(lifetime.get())
                 if not re.fullmatch("[0-9a-f]{1,40}", value):
                     raise ValueError("Enter 1–40 hexadecimal digits for the prefix or suffix.")
-                if not MIN_SEARCH_BLOCKS <= count <= 1440 or parse_coins(amount.get().strip(), 8) <= 0:
-                    raise ValueError(f"Enter a positive reward and {MIN_SEARCH_BLOCKS}–1440 blocks to allow time for delivery.")
+                if not MIN_SEARCH_BLOCKS <= count <= 1440 or parse_coins(amount.get().strip(), 8) < 100_000_000:
+                    raise ValueError(f"Enter at least 1 VNTE and {MIN_SEARCH_BLOCKS}–1440 blocks to allow time for delivery.")
             except ValueError as exc:
                 message.set(str(exc))
                 return
             if not messagebox.askokcancel(
                 "Confirm bounty",
                 f"Lock {amount.get().strip()} test VNTE for a {kind.get()} match of {value} "
-                f"for {count:,} blocks?\n\nThe opening fee is 1 test VNTE.",
+                f"for {count:,} blocks?\n\nMaximum opening fee  1 test VNTE.",
                 parent=dialog,
             ):
                 return

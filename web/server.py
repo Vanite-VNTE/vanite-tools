@@ -1,8 +1,11 @@
 """Read-only WSGI frontend for the Vanite chain index."""
+from collections import OrderedDict
+import ipaddress
 import json
 import logging
 import os
 import threading
+import time
 from contextlib import closing
 from http import HTTPStatus
 from pathlib import Path
@@ -20,8 +23,29 @@ RECORDS = {"block", "tx", "address", "bounty"}
 class Explorer:
     def __init__(self, index):
         self.index = index
+        self.clients = OrderedDict()
+        self.lock = threading.Lock()
 
-    def route(self, db, path, query, api):
+    def allow_lookup(self, peer):
+        try:
+            ip = ipaddress.ip_address(peer)
+            ip = getattr(ip, 'ipv4_mapped', None) or ip
+            key = str(ipaddress.ip_network((ip, 64), strict=False)) if ip.version == 6 else str(ip)
+        except ValueError:
+            key = "unknown"
+        with self.lock:
+            now = time.monotonic()
+            while self.clients and next(iter(self.clients.values()))[1] <= now - 60:
+                self.clients.popitem(last=False)
+            if key not in self.clients and len(self.clients) >= 4096:
+                raise data.PageError(429, "Lookup capacity is busy. Try again shortly.")
+            credit, last = self.clients.pop(key, (6, now))
+            credit = min(6, credit + (now - last) / 4)
+            self.clients[key] = (max(0, credit - 1) if credit >= 1 else credit, now)
+            if credit < 1:
+                raise data.PageError(429, "Your lookup limit was reached. Try again shortly.")
+
+    def route(self, db, path, query, api, peer):
         meta = data.state(db)
         parts = path.strip("/").split("/")
         if path in ("/readyz", "/status"):
@@ -52,6 +76,8 @@ class Explorer:
             return 200, values if api else pages.listing(kind, values, meta), []
         if len(parts) == 2 and parts[0] in RECORDS:
             kind, value = parts
+            if kind in ("address", "bounty"):
+                self.allow_lookup(peer)
             record = data.lookup(db, self.index.node, kind, value, meta)
             return 200, record if api else pages.record(kind, record, meta), []
         raise data.PageError(404, "This page does not exist.")
@@ -78,11 +104,11 @@ class Explorer:
                 with closing(connect(self.index.path)) as db:
                     db.execute("PRAGMA query_only=ON")
                     db.execute("BEGIN")
-                    code, body, extra = self.route(db, path, parse_qs(env.get("QUERY_STRING",""),max_num_fields=8), api)
+                    code, body, extra = self.route(db, path, parse_qs(env.get("QUERY_STRING",""),max_num_fields=8), api, env.get("REMOTE_ADDR", ""))
         except (data.PageError, UpstreamError, ValueError) as exc:
             code = exc.code if isinstance(exc,data.PageError) else 503 if isinstance(exc,UpstreamError) else 400
             message = str(exc) if isinstance(exc,(data.PageError,UpstreamError)) else "Invalid request."
-            if code == 503:
+            if code in (429, 503):
                 extra.append(("Retry-After","8"))
             body = {"error":message} if api else pages.layout(HTTPStatus(code).phrase,
                      '<p class="notice">'+pages.e(message)+'</p>'+pages.link("/","Back to overview","view"))
@@ -105,13 +131,18 @@ class Explorer:
 
 def main():
     from waitress import serve
-    path = Path(os.getenv("VANITE_INDEX", "index.sqlite3"))
+    path = Path(os.getenv("VANITE_INDEX", "index-v3.sqlite3"))
     path.parent.mkdir(parents=True, exist_ok=True)
-    index = Index(path, Node(os.getenv("VANITE_RPC","http://127.0.0.1:9944")))
+    index = Index(path, Node(os.getenv("VANITE_RPC","http://127.0.0.1:9946")))
     threading.Thread(target=index.run, name="chain-index", daemon=True).start()
+    proxy = os.getenv("VANITE_TRUSTED_PROXY")
+    options = {}
+    if proxy:
+        options.update(trusted_proxy=str(ipaddress.ip_address(proxy)), trusted_proxy_count=1,
+                       trusted_proxy_headers={"x-forwarded-for"})
     serve(Explorer(index), host=os.getenv("VANITE_BIND","127.0.0.1"), port=int(os.getenv("PORT","8080")),
           threads=6, connection_limit=96, channel_timeout=20, max_request_header_size=12288,
-          max_request_body_size=1024, ident="Vanite Explorer")
+          max_request_body_size=1024, ident="Vanite Explorer", **options)
 
 
 if __name__ == "__main__":

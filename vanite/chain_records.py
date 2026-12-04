@@ -1,13 +1,11 @@
 """Read block records and native testnet transfers and bounty envelopes."""
-import hashlib
+from . import sdk_tx
+from .sdk_mining import LOCAL_V3, _read_compact
 
-from . import protocol
-from .sdk_mining import PUBLIC_V2, _read_compact
-
-GENESIS_TIME = 1796249768
+GENESIS_TIME = 1796342400
 
 
-def decode_block(block_hash, block, *, chain_id=PUBLIC_V2.chain_id):
+def decode_block(block_hash, block, *, chain_id=LOCAL_V3.chain_id, outcomes=None):
     header = block["header"]
     height = int(header["number"], 16)
     stamp, miner = GENESIS_TIME, None
@@ -20,50 +18,41 @@ def decode_block(block_hash, block, *, chain_id=PUBLIC_V2.chain_id):
         miner = "0x" + job[start + 8:start + 28].hex()
     row = (height, block_hash, header["parentHash"], stamp, miner, header["stateRoot"],
            header["extrinsicsRoot"], len(block["extrinsics"]))
-    return row, [decode_tx(height, i, encoded, chain_id=chain_id) for i, encoded in enumerate(block["extrinsics"])]
+    results = {i: (ok, fee) for i, ok, fee in (outcomes or ())}
+    return row, [decode_tx(height, i, encoded, chain_id=chain_id, outcome=results[i])
+                 for i, encoded in enumerate(block["extrinsics"])]
 
 
-def decode_tx(height, position, encoded, *, chain_id=PUBLIC_V2.chain_id):
+def decode_tx(height, position, encoded, *, chain_id=LOCAL_V3.chain_id, outcome=None):
     raw = bytes.fromhex(encoded.removeprefix("0x"))
-    tx_hash = "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest()
+    tx_hash = "0x" + sdk_tx.digest(raw).hex()
     base = (height, position, tx_hash)
-    unknown = base + (None, "Extrinsic", None, None, None, None, None, None, None, None)
-    size, pos = _read_compact(raw, 0)
-    if size != len(raw) - pos or raw[pos:pos + 4] != b"\x45\x00\x02\x00":
-        return unknown
-    size, pos = _read_compact(raw, pos + 4)
-    wire = raw[pos:]
-    if len(wire) != size:
-        return unknown
-    if wire.startswith(protocol.TRANSFER_DOMAIN + chain_id):
-        pos = len(protocol.TRANSFER_DOMAIN) + 32
-        tag = 0
-    elif wire.startswith(protocol.BOUNTY_TRANSACTION_DOMAIN + chain_id):
-        pos = len(protocol.BOUNTY_TRANSACTION_DOMAIN) + 32
-        tag, pos = wire[pos], pos + 1
-    else:
-        return unknown
-    if tag > 3:
-        return unknown
-    native_id = "0x" + hashlib.sha256(wire).hexdigest()
-    sender = "0x" + protocol.address(protocol.decode(wire[pos:pos + 33])).hex()
-    pos += 33
+    try:
+        sender, nonce, _, tag, body = sdk_tx.decode(encoded)
+    except (ValueError, IndexError):
+        return base + (None, "Extrinsic", None, None, None, None, None, None, None, None)
+    kinds = ("Transfer", "Open bounty", "Claim bounty", "Refund bounty")
+    if tag >= len(kinds):
+        return base + (None, "Extrinsic", None, None, None, None, None, None, None, None)
     recipient = amount = bounty = pattern = lifetime = None
+    kind = kinds[tag]
     if tag == 0:
-        recipient = "0x" + wire[pos:pos + 20].hex()
-        amount = str(int.from_bytes(wire[pos + 20:pos + 28], "big"))
-        pos += 28
-    fee = str(int.from_bytes(wire[pos:pos + 8], "big"))
-    nonce = str(int.from_bytes(wire[pos + 8:pos + 16], "big"))
-    pos += 16
-    if tag == 1:
-        length = int.from_bytes(wire[pos + 34:pos + 36], "big")
-        pattern = wire[pos + 36:pos + 36 + length].decode("ascii")
-        pos += 36 + length
-        amount = str(int.from_bytes(wire[pos:pos + 8], "big"))
-        lifetime = int.from_bytes(wire[pos + 8:pos + 12], "big")
-        bounty = native_id
-    elif tag in (2, 3):
-        bounty = "0x" + wire[pos:pos + 32].hex()
-    kind = ("Transfer", "Open bounty", "Reserve bounty", "Reveal bounty")[tag]
-    return base + (native_id, kind, sender, recipient, amount, fee, nonce, bounty, pattern, lifetime)
+        recipient = "0x" + body[:20].hex()
+        amount = str(int.from_bytes(body[20:28], "little"))
+    elif tag == 1:
+        size, start = _read_compact(body, 34)
+        pattern = body[start:start+size].decode("ascii")
+        amount = str(int.from_bytes(body[-12:-4], "little"))
+        lifetime = int.from_bytes(body[-4:], "little")
+        bounty = sdk_tx.bounty_id(chain_id, sender, body, nonce)
+    else:
+        bounty = "0x" + body[:32].hex()
+    fee = None
+    if outcome is not None:
+        success, fee = outcome
+        fee = str(fee)
+        if not success:
+            kind = "Failed " + kind
+            recipient = amount = bounty = pattern = lifetime = None
+    alias = bounty if tag == 1 and bounty else tx_hash
+    return base + (alias, kind, "0x"+sender.hex(), recipient, amount, fee, str(nonce), bounty, pattern, lifetime)

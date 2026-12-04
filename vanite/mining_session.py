@@ -7,6 +7,7 @@ import subprocess
 
 from . import mining, settings, transport
 from .keys import private_directory
+from . import keys
 from .ownership import FileLease
 from .bounty_market import BountyMarket
 from .sdk_mining import SdkMiningNode
@@ -109,14 +110,16 @@ def run_session(network, directory, options, stop, report, search_target=None):
                 if not receipts.is_dir():
                     private_directory(receipts)
         else:
-            _, buyer_key = settings.local_wallet(chain / "vanity")
-            request = str(buyer_key.with_name("public-request.json"))
-            receipts = buyer_key.parent / "receipts"
+            root = chain / "vanity" / "wallet"
+            folder, _ = keys.personal_request(root, options.mask)
+            request = str(folder / "public-request.json")
+            cfg["personal_wallet"] = str(root)
+            receipts = root / "receipts"
+        if mining.read_public_request(request)["mask"] != options.mask:
+            raise ValueError("The miner pattern differs from the owner's approved request.")
         cfg.update(spool_dir=cfg["output_dir"], output_dir=str(receipts),
                    vanity={"mode": "local", "patterns": [options.mask],
                            "public_request": request})
     report({"event": "connected", "node": url, "recipient": cfg["recipient"]})
     return mining.run(cfg, stop_event=stop, logger=report, search_target=search_target,
                       bounty_market=BountyMarket(network, url, directory) if search_target else None)
-
-

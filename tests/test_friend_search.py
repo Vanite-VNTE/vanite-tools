@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from vanite import cli, keys, mining, mining_session, protocol
-from vanite.sdk_mining import PUBLIC_V2, SdkMiningNode, SdkWork
+from vanite.sdk_mining import LOCAL_V3, SdkMiningNode, SdkWork
 
 
 def wallet_command(*args):
@@ -28,7 +28,7 @@ class FriendSearchTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.owner = self.root / "owner"
         self.finder = self.root / "finder"
-        public_file = wallet_command("create-request", self.owner)["public_request"]
+        public_file = wallet_command("create-request", self.owner, "--prefix", "?")["public_request"]
         self.request = self.root / "received-request.json"
         self.request.write_bytes(Path(public_file).read_bytes())
         self.public = mining.read_public_request(self.request)["public_key"]
@@ -66,7 +66,7 @@ class FriendSearchTest(unittest.TestCase):
         export = Path(output["export_file"])
         self.assertEqual(export.parent, self.owner)
         self.assertEqual(protocol.address(keys.public_from_secret(int(export.read_text(), 16))).hex(), address)
-        wallet_command("create-request", self.finder)
+        wallet_command("create-request", self.finder, "--prefix", "?")
         with self.assertRaisesRegex(ValueError, "different public request"):
             keys.export_receipt_key(self.finder, receipt)
         self.assertFalse(list(self.finder.glob("vanity-*.hex")))
@@ -79,6 +79,36 @@ class FriendSearchTest(unittest.TestCase):
             keys.export_receipt_key(self.owner, receipt)
         self.assertEqual(export.read_text(), "existing file")
 
+    def test_owner_pattern_is_required_and_request_yields_one_address(self):
+        folder = self.root / "strict"
+        public = keys.create(folder, mask="a")["public_key"]
+        base = protocol.decode(bytes.fromhex(public))
+        matches = []
+        wrong = None
+        for offset in range(1, 256):
+            address = protocol.address(protocol.add(base, keys.public_from_secret(offset))).hex()
+            row = {"buyer_point": public, "address": address, "offset": f"{offset:x}"}
+            if address.startswith("a"):
+                matches.append(row)
+            else:
+                wrong = row
+            if wrong and len(matches) >= 2:
+                break
+        self.assertGreaterEqual(len(matches), 2)
+        path = self.root / "returned.json"
+        for extra in ({}, {"pattern": "?"}):
+            path.write_text(json.dumps({**wrong, **extra}))
+            with self.assertRaisesRegex(ValueError, "approved pattern"):
+                keys.export_receipt_key(folder, path)
+        path.write_text(json.dumps(matches[0]))
+        export = keys.export_receipt_key(folder, path)
+        self.assertNotIn("private_key", json.loads((folder / "buyer-key.json").read_bytes()))
+        self.assertEqual(keys.export_receipt_key(folder, path), export)
+        path.write_text(json.dumps(matches[1]))
+        with self.assertRaisesRegex(ValueError, "single-use"):
+            keys.export_receipt_key(folder, path)
+        self.assertEqual(list(folder.glob("vanity-*.hex")), [export])
+
     def test_desktop_chooses_only_public_files_and_returns_receipt_paths(self):
         try:
             import tkinter as tk
@@ -90,7 +120,7 @@ class FriendSearchTest(unittest.TestCase):
             self.skipTest("A desktop display is unavailable")
         window.withdraw()
         self.addCleanup(window.destroy)
-        app = miner_gui.MinerWindow(window, PUBLIC_V2, self.finder)
+        app = miner_gui.MinerWindow(window, LOCAL_V3, self.finder)
         with patch.object(miner_gui, "launch") as launch, \
                 patch.object(sys, "argv", ["vanite-miner", "--gui", "--prefix", "cafe"]):
             cli.miner()
@@ -131,7 +161,7 @@ class FriendSearchTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("VANITE_WORKER"), "set VANITE_WORKER to exercise the native worker")
     def test_worker_finds_a_friends_address_and_mines_for_the_finder(self):
-        genesis = PUBLIC_V2.chain_id
+        genesis = LOCAL_V3.chain_id
         tip = {"genesis": "0x" + genesis.hex(), "hash": "0x" + genesis.hex(), "height": 0}
         reward = "12" * 20
         proposals = {}
@@ -182,7 +212,7 @@ class FriendSearchTest(unittest.TestCase):
 
         backend = os.environ.get("VANITE_TEST_BACKEND", "cpu")
         args = ["vanite-miner", "--directory", str(self.finder), "--backend", backend, "--recipient", reward,
-                "--prefix", "c", "--public-request", str(self.request)]
+                "--prefix", "?", "--public-request", str(self.request)]
         with patch.object(sys, "argv", args), patch.object(SdkMiningNode, "rpc", rpc), \
                 patch.object(mining_session, "run_session", bounded_session):
             cli.miner()
@@ -191,5 +221,5 @@ class FriendSearchTest(unittest.TestCase):
         self.assertFalse(list(self.finder.rglob("buyer-key.json")))
         self.assertEqual(receipts[0].parent, self.finder / genesis.hex() / "friend-receipts")
         result = wallet_command("recover-receipt", self.owner, receipts[0])
-        self.assertTrue(result["address"].startswith("c"))
+        self.assertTrue(protocol.mask_match(bytes.fromhex(result["address"]), "?"))
         self.assertEqual(Path(result["export_file"]).parent, self.owner)

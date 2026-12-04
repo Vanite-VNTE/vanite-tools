@@ -18,6 +18,8 @@ PUBLIC_V2 = SdkNetwork(
     bytes.fromhex("695032bed18c99235e1f373a0621dadaebf0bbbcfc51e863dfbb26c58f50c290"),
     "http://127.0.0.1:9944",
 )
+LOCAL_V3 = SdkNetwork(bytes.fromhex("0dbc02ba297bf231e33bb7bd4f37a89812d1f666536efa8f8efc90eff796e804"), "http://127.0.0.1:9946")
+
 MAX_BLOCK = 1024 * 1024  # vanity_submitWork takes at most one MiB before hex encoding.
 
 
@@ -143,7 +145,7 @@ class SdkMiningNode:
     def tip(self):
         tip = self.rpc("vanity_tip")
         if not isinstance(tip, dict) or rpc_hash(tip.get("genesis")) != self.chain_id:
-            raise ValueError("This node is on a different network. Check the v2 RPC URL.")
+            raise ValueError("This node is on a different network. Check the v3 RPC URL.")
         ref.uint(tip.get("height"), 64)
         rpc_hash(tip.get("hash"))
         return tip
@@ -153,7 +155,7 @@ class SdkMiningNode:
         if rpc_hash(self.rpc("chain_getBlockHash", 0)) != self.chain_id:
             raise ValueError("The node’s genesis does not match the selected testnet.")
         if self.rpc("system_health").get("isSyncing") is not False:
-            raise ValueError("The v2 node is syncing. Start mining when it has caught up.")
+            raise ValueError("The v3 node is syncing. Start mining when it has caught up.")
 
     def template(self, base, nonce):
         tip = self.tip()
@@ -163,7 +165,7 @@ class SdkMiningNode:
         if self.cached and self.cached[0] == key and time.monotonic() < self.refresh_at:
             return self.cached[1]
         if self.rpc("system_health").get("isSyncing") is not False:
-            raise ValueError("Waiting for the v2 node to finish syncing")
+            raise ValueError("Waiting for the v3 node to finish syncing")
         job = self.rpc("vanity_getWork", {"parent": tip["hash"], "recipient": "0x" + self.recipient,
                                          "base": base, "extra": extra})
         work = SdkWork.parse(job)
@@ -172,7 +174,7 @@ class SdkMiningNode:
                 or h.height != tip["height"] + 1 or h.recipient.hex() != self.recipient
                 or h.base.hex() != base or h.extra_nonce.hex() != extra
                 or h.target <= 0 or job.get("target") != str(h.target) or work.counter != 0):
-            raise ValueError("The v2 mining job does not match the selected chain, reward or work request")
+            raise ValueError("The v3 mining job does not match the selected chain, reward or work request")
         self.cached = key, work
         self.refresh_at = time.monotonic() + 5
         return work
@@ -184,10 +186,10 @@ class SdkMiningNode:
         self.cached = None
         tip = self.tip()
         if tip["height"] < h.height - 1 or self.rpc("system_health").get("isSyncing") is not False:
-            raise RuntimeError("Waiting for the v2 node to synchronize the pending block’s parent")
+            raise RuntimeError("Waiting for the v3 node to synchronize the pending block’s parent")
         if rpc_hash(tip["hash"]) == h.parent:
             if self.rpc("vanity_submitWork", work.proposal.hex(), work.counter) != work.identifier:
-                raise ValueError("The v2 node acknowledged a different block")
+                raise ValueError("The v3 node acknowledged a different block")
         # This also resolves a lost RPC acknowledgment after a restart. A competing
         # canonical block retires the stale proof without counting a reward.
         return self.rpc("chain_getBlockHash", h.height) == work.identifier

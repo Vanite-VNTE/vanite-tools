@@ -15,7 +15,6 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 from uuid import uuid4
-import webbrowser
 
 from . import settings
 from .protocol import unhex
@@ -26,8 +25,8 @@ from . import protocol as ref
 from . import transport
 from .mining_session import Options, opencl_devices, run_session
 from .bounty_market import BountyMarket, SearchTarget
-from .sdk_mining import PUBLIC_V2, SdkMiningNode, SdkNetwork, rpc_hash
-from .wallet_gui import NODE_RELEASE, WalletPane
+from .sdk_mining import LOCAL_V3, SdkMiningNode, SdkNetwork, rpc_hash
+from .wallet_gui import WalletPane
 
 
 def save_options(path, options):
@@ -46,7 +45,7 @@ def save_options(path, options):
 
 def gui_network(manifest=None):
     if manifest is None:
-        return PUBLIC_V2
+        return LOCAL_V3
     with Path(manifest).open("rb") as stream:
         raw = stream.read(16385)
     if len(raw) > 16384:
@@ -55,9 +54,9 @@ def gui_network(manifest=None):
     if isinstance(data, dict) and "chain_sha256" in data:
         unhex(data["chain_sha256"], 32)
         genesis = rpc_hash(data.get("genesis"))
-        if genesis != PUBLIC_V2.chain_id:
+        if genesis != LOCAL_V3.chain_id:
             raise ValueError("The manifest belongs to a different network.")
-        return PUBLIC_V2
+        return LOCAL_V3
     raise ValueError("Expected a Vanite network manifest.")
 
 
@@ -461,7 +460,9 @@ class MinerWindow:
             self._show_tab()
             dialog.destroy()
 
-        ttk.Button(pane, text="Download Vanite Node", command=lambda: webbrowser.open(NODE_RELEASE)).grid(
+        ttk.Button(pane, text="Local v3 node setup", command=lambda: messagebox.showinfo("Local v3 node",
+                   "Build vanite-node from the testnet-v3 branch and run vanite-node --chain local-v3 --no-mdns. "
+                   "Wallet actions use 127.0.0.1:9946.", parent=self.root)).grid(
             row=3, column=0, sticky="w", padx=(0, 8))
         ttk.Button(pane, text="Save connection", style="Go.TButton", command=apply).grid(
             row=3, column=1, sticky="e")
@@ -666,12 +667,14 @@ class MinerWindow:
         if not chosen:
             return
         try:
-            read_public_request(chosen)
+            request = read_public_request(chosen)
         except (OSError, ValueError, TypeError, KeyError):
             messagebox.showerror("Invalid public request", "Choose the public-request.json sent by the owner.",
                                  parent=self.root)
             return
         self.public_request.set(chosen)
+        self.prefix.set(request["mask"])
+        self.match_kind.set("prefix")
         self.personal_search.set(True)
         self._controls()
         self.prefix_entry.focus_set()
@@ -682,11 +685,13 @@ class MinerWindow:
             return
         directory = Path(parent) / ("vanite-request-" + uuid4().hex[:12])
         try:
-            client.create(directory)
+            pattern = self.prefix.get().strip().lower().removeprefix("0x")
+            opts = Options(prefix=pattern, match_kind=self.match_kind.get(), personal_search=True).checked()
+            client.create(directory, mask=opts.mask)
             public_file = directory / "public-request.json"
             self.root.clipboard_clear()
             self.root.clipboard_append(str(public_file))
-            messagebox.showinfo("Request created", f"Share only {public_file} and your chosen pattern.\n\n"
+            messagebox.showinfo("Request created", f"Share {public_file} for the approved mask {opts.mask}.\n\n"
                                 "The public file path was copied. Keep the request folder for recovery.", parent=self.root)
         except (OSError, ValueError) as exc:
             messagebox.showerror("Could not create request", str(exc), parent=self.root)

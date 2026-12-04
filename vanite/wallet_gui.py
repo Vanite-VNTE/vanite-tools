@@ -13,11 +13,11 @@ from .ledger import parse_coins
 from .wallet_activity import account_state, activity_page, pending_transaction
 from .wallet_files import backup_wallet, create_wallet, open_wallet, receiving_address, restore_wallet
 from .wallet_import import import_v2
+from .sdk_mining import PUBLIC_V2
 
 
-EXPLORER = "https://explorer.vanite.org"
+EXPLORER = "http://127.0.0.1:8080"
 FEE = 100_000_000
-NODE_RELEASE = "https://github.com/Vanite-VNTE/vanite-node/releases"
 
 
 class WalletPane(ttk.Frame):
@@ -31,7 +31,7 @@ class WalletPane(ttk.Frame):
         self.connection = tk.StringVar(self, "Checking the local wallet…")
         self.pending = tk.StringVar(self)
         self.feedback = tk.StringVar(self)
-        self.activity_note = tk.StringVar(self, "Load activity from your selected node.")
+        self.activity_note = tk.StringVar(self, "Load activity from your local validator.")
         self.busy = None
         self.ready = False
         self.free = None
@@ -225,7 +225,7 @@ class WalletPane(ttk.Frame):
             address = "0x" + address
             pending = pending_transaction(directory, network.chain_id)
             try:
-                node = BountyMarket(network, url, directory).node
+                node = BountyMarket(network, url, directory).wallet_node
                 return address, pending, account_state(node, address), None
             except (OSError, ValueError, KeyError, RuntimeError) as exc:
                 return address, pending, None, str(exc)
@@ -239,7 +239,7 @@ class WalletPane(ttk.Frame):
                 self.head = self.free = None
                 self.spendable.set("—")
                 self.held.set("—")
-                self.connection.set(f"Node unavailable. Check the node URL and whether Vanite Node is running. {error}")
+                self.connection.set(f"Local validator unavailable. Check Vanite Node at 127.0.0.1:9946. {error}")
                 return
             self.head, health, balance = state
             self.ready = health.get("isSyncing") is False
@@ -274,7 +274,7 @@ class WalletPane(ttk.Frame):
         form.columnconfigure(0, weight=1)
         recipient = tk.StringVar(dialog)
         amount = tk.StringVar(dialog)
-        note = tk.StringVar(dialog, "The node charges a 1 test VNTE transaction fee.")
+        note = tk.StringVar(dialog, "The wallet approves an SDK fee of up to 1 test VNTE.")
         for row, title, field in ((0, "Recipient address", recipient), (2, "Amount in test VNTE", amount)):
             ttk.Label(form, text=title).grid(row=row, sticky="w", pady=(0, 4))
             widget = ttk.Entry(form, textvariable=field, width=48)
@@ -287,7 +287,7 @@ class WalletPane(ttk.Frame):
             try:
                 destination = receiving_address(recipient.get())
                 atoms = parse_coins(amount.get().strip(), 8)
-                if self.free is None or self.free < atoms + FEE:
+                if self.free is None or self.free <= atoms:
                     raise ValueError("The wallet needs enough spendable test VNTE for the amount and fee.")
             except ValueError as exc:
                 note.set(str(exc))
@@ -295,7 +295,7 @@ class WalletPane(ttk.Frame):
             if messagebox.askokcancel(
                 "Confirm transfer",
                 f"Send {coins(atoms)} test VNTE to\n{destination}\n\n"
-                f"Network fee   1 test VNTE\nTotal   {coins(atoms + FEE)} test VNTE",
+                f"Maximum SDK fee   1 test VNTE\nMaximum total   {coins(atoms + FEE)} test VNTE",
                 parent=dialog,
             ) and self.transact("send", destination=destination, amount=coins(atoms), expected_address=sender):
                 dialog.destroy()
@@ -340,7 +340,7 @@ class WalletPane(ttk.Frame):
         head = self.activity_head if older else self.head
         if head is None:
             return
-        node = self._market().node
+        node = self._market().wallet_node
         address = self.address.get()
         cursor = self.cursor if older else None
         if older and cursor is None:
@@ -410,7 +410,7 @@ class WalletPane(ttk.Frame):
             if source:
                 directory = self._new_location("Choose where to create the imported v2 wallet")
                 if directory is not None:
-                    self._task("files", lambda: import_v2(source, directory, self.window.network),
+                    self._task("files", lambda: import_v2(source, directory, PUBLIC_V2),
                                lambda result: self._activate(directory, result["address"]))
 
     def backup(self):
@@ -421,7 +421,7 @@ class WalletPane(ttk.Frame):
                                             filetypes=[("Vanite wallet backup", "*.vnte-backup")])
         if not path:
             return
-        first = simpledialog.askstring("Backup password", "Enter a password of at least 12 characters.", show="*", parent=self.root)
+        first = simpledialog.askstring("Backup password", "Delivered keys are included. Unfinished personal searches stay on this computer. Enter at least 12 characters.", show="*", parent=self.root)
         if first is None:
             return
         repeat = simpledialog.askstring("Confirm backup password", "Re-enter your backup password.", show="*", parent=self.root)

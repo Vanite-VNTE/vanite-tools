@@ -1,5 +1,4 @@
 """Mine blocks and search locally selected bounty or personal address patterns."""
-from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from hashlib import sha256
@@ -16,7 +15,7 @@ from urllib.parse import urlsplit
 from cryptography.hazmat.primitives.asymmetric import ec
 from .protocol import unhex
 from . import protocol as ref
-from . import transport
+from . import transport, sdk_tx
 from .sdk_mining import SdkMiningNode
 
 
@@ -67,12 +66,13 @@ def read_public_request(path):
     if len(raw) > 4096:
         raise ValueError("public request too large")
     request = transport.decode(raw)
-    if (type(request) is not dict or set(request) - {"disposable", "public_key", "key_generation"}
-            or request.get("disposable") is not True):
+    if (type(request) is not dict or set(request) - {"disposable", "public_key", "key_generation", "purpose", "mask"}
+            or request.get("disposable") is not True or request.get("purpose") != "direct-v3"):
         raise ValueError("expected public disposable buyer request")
     public = unhex(request["public_key"], 33)
     ref.decode(public)
-    return {"public_key": public.hex(), "disposable": True}
+    ref.mask_match(bytes(20), request.get("mask"))
+    return {"public_key": public.hex(), "disposable": True, "mask": request["mask"]}
 
 
 def _generator_multiple(scalar):
@@ -283,26 +283,17 @@ def validate_batch(template, start, count, patterns, batch):
     return batch
 
 
-def _save_receipts(output, buyer, template, patterns, witnesses, offsets, writers):
-    saved = []
-    preheader = template.preheader.hex()
-    for witness, offset in zip(witnesses, offsets, strict=True):
-        receipt = {"disposable": True, "buyer_point": buyer["public_key"], "preheader": preheader,
-                   "counter": witness["counter"], "offset": f"{offset:064x}", "address": witness["address"].lower(),
-                   "pattern": patterns[witness["mask"]]}
-        name = sha256(transport.canonical(receipt)).hexdigest()
-        saved.append((output / f"receipt-{name}.json", receipt))
-    # Identical masks can produce the same file. Give each path one writer.
-    unique = dict(saved)
-    if writers is None or len(unique) < 2:
-        for path, receipt in unique.items():
-            _atomic_json(path, receipt)
-    else:
-        futures = [writers.submit(_atomic_json, path, receipt) for path, receipt in unique.items()]
-        wait(futures)
-        for future in futures:
-            future.result()
-    return saved
+def _save_receipt(output, buyer, template, mask, witness, offset):
+    receipt = {"disposable": True, "buyer_point": buyer["public_key"], "preheader": template.preheader.hex(),
+               "counter": witness["counter"], "offset": f"{offset:064x}", "address": witness["address"].lower(),
+               "pattern": mask}
+    name = sha256(bytes.fromhex(buyer["public_key"])).hexdigest()
+    path = output / f"receipt-{name}.json"
+    # The output directory is leased by this miner. Restarts retain the original delivery.
+    if not path.exists():
+        _atomic_json(path, receipt)
+        return [(path, receipt)]
+    return []
 
 
 def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, worker_factory=Worker,
@@ -328,7 +319,10 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
     buyer = read_public_request(vanity["public_request"]) if mode == "local" else None
     patterns = vanity.get("patterns", []) if buyer else []
     buyer_stream = _BuyerStream.create(buyer["public_key"]) if buyer else None
+    if buyer and patterns != [buyer["mask"]]:
+        raise ValueError("The miner pattern differs from the owner's approved request.")
     personal_buyer, personal_patterns = buyer, patterns
+    personal_wallet = Path(config["personal_wallet"]) if config.get("personal_wallet") else None
     active_bounty = None
     check_bounty_at = 0
     stats = {"batches": 0, "blocks_accepted": 0, "candidates": 0,
@@ -343,7 +337,7 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
     nonce = secrets.randbits(128)
     backoff = 1
     count = config.get("batch_count", 256)
-    writers = ThreadPoolExecutor(max_workers=4) if mode == "local" else None
+    finder = None
     try:
         while (not stop_event.is_set() and (max_batches is None or stats["batches"] < max_batches)
                and (max_blocks is None or stats["blocks_accepted"] < max_blocks)):
@@ -374,6 +368,9 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
                         check_bounty_at = time.monotonic() + 3
                     if selected != active_bounty:
                         active_bounty = selected
+                        if selected and finder is None:
+                            from . import settings
+                            finder = bytes.fromhex(settings.local_wallet(bounty_market.directory)[0])
                         buyer = {"public_key": selected.buyer} if selected else personal_buyer
                         patterns = [selected.mask] if selected else personal_patterns
                         buyer_stream = _BuyerStream.create(buyer["public_key"]) if buyer else None
@@ -381,15 +378,21 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
                         next_counter, nonce = 0, secrets.randbits(128)
                         logger({"event": "search_changed", "id": selected.ident if selected else None})
                 if next_counter >= 1 << 64:
+                    if active_bounty:
+                        buyer_stream = _BuyerStream.create(buyer["public_key"])
                     nonce = secrets.randbits(128)
                     previous = template = None
                     next_counter = 0
                 if template is None or time.monotonic() >= refresh_at:
                     base = buyer_stream.base.hex() if buyer_stream else None
+                    if active_bounty:
+                        nonce = int.from_bytes(sdk_tx.work_tag(node.chain_id, bytes.fromhex(active_bounty.ident[2:]),
+                                                               finder, buyer_stream.base), "big")
                     template = node.template(base, nonce)
                     if previous is not None and template.preheader != previous:
-                        nonce = secrets.randbits(128)
-                        template = node.template(base, nonce)
+                        if not active_bounty:
+                            nonce = secrets.randbits(128)
+                            template = node.template(base, nonce)
                         next_counter = 0
                     previous = template.preheader
                     refresh_at = time.monotonic() + poll_seconds
@@ -428,13 +431,27 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
                 if active_bounty and offsets:
                     for witness, offset in zip(batch["witnesses"], offsets, strict=True):
                         if offset:
-                            bounty_market.save_match(active_bounty, offset, witness["address"])
+                            bounty_market.save_match(active_bounty, offset, witness["address"], template.preheader, witness["counter"])
                             search_target.finish(active_bounty)
                             logger({"event": "bounty_match", "id": active_bounty.ident, "address": witness["address"]})
                             break
                 elif offsets:
-                    saved = _save_receipts(output, buyer, template, patterns, batch["witnesses"], offsets, writers)
+                    for witness, offset in zip(batch["witnesses"], offsets, strict=True):
+                        if offset:
+                            saved = _save_receipt(output, buyer, template, buyer["mask"], witness, offset)
+                            personal_buyer, personal_patterns = None, []
+                            buyer, patterns, buyer_stream = None, [], None
+                            break
                 for receipt_path, receipt in saved:
+                    if personal_wallet:
+                        from .keys import personal_request, seal_personal_receipt
+                        key_file = personal_wallet / "requests" / receipt["buyer_point"] / "buyer-key.json"
+                        seal_personal_receipt(key_file, receipt_path)
+                        _, buyer = personal_request(personal_wallet, receipt["pattern"])
+                        patterns = [buyer["mask"]]
+                        personal_buyer, personal_patterns = buyer, patterns
+                        buyer_stream = _BuyerStream.create(buyer["public_key"])
+                        previous, next_counter, nonce, refresh_at = None, 0, secrets.randbits(128), 0
                     if mode == "local":
                         logger({"event": "vanity_match", "address": receipt["address"], "pattern": receipt["pattern"],
                                 "receipt": str(receipt_path)})
@@ -471,8 +488,6 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
     finally:
         if worker is not None:
             worker.close()
-        if writers is not None:
-            writers.shutdown()
     return stats
 
 

@@ -10,7 +10,7 @@ from .transport import public_origin
 def launch(directory=None, rpc=None, *, start_tab="wallet"):
     from .miner_gui import launch as launch_window
 
-    default = Path.home() / ".vanite"
+    default = Path.home() / ".vanite-v3"
     choice = default / "desktop-profile.json"
     remember = None
     if directory is None:

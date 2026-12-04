@@ -4,6 +4,7 @@
 !vanite/chain_records.py
 !vanite/protocol.py
 !vanite/sdk_mining.py
+!vanite/sdk_tx.py
 !vanite/transport.py
 !web/
 !web/*.py

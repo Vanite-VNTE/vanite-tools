@@ -1,17 +1,17 @@
 # Vanite testnet web explorer
 
-The explorer indexes canonical blocks from genesis, decodes native transfers and bounty actions, and serves HTML and a read-only JSON API. Each address or bounty lookup pins the node's state to the indexed block hash. A chain reorganization removes disconnected transactions and replaces the affected blocks. [Live explorer](https://explorer.vanite.org/)
+The explorer indexes canonical blocks from genesis, decodes native transfers and bounty actions, and serves HTML and a read-only JSON API. Each address or bounty lookup pins the node's state to the indexed block hash. A chain reorganization removes disconnected transactions and replaces the affected blocks.
 
 ## Run locally
 
-Use Python 3.11 or later and a synced Vanite v2 testnet node with archive state. From the root of vanite-tools, run
+Use Python 3.11 or later and a synced Vanite local v3 node with archive state. From the root of vanite-tools, run
 
 ~~~sh
 python -m pip install --require-hashes -r web/requirements.txt
 python -m web.server
 ~~~
 
-Open http://127.0.0.1:8080. The default RPC origin is http://127.0.0.1:9944. Set `VANITE_RPC`, `VANITE_INDEX`, `VANITE_BIND`, or `PORT` to override the origin, database file, listening address, or web port. The index starts backfilling on launch and survives restarts.
+Open http://127.0.0.1:8080. The default RPC origin is http://127.0.0.1:9946. Set `VANITE_RPC`, `VANITE_INDEX`, `VANITE_BIND`, or `PORT` to override the origin, database file, listening address, or web port. The index starts backfilling on launch and survives restarts.
 
 ## Docker and Cloudflare Tunnel
 
@@ -19,11 +19,13 @@ Build from the repository root. The Compose service uses two existing Docker net
 
 ~~~sh
 docker build -f web/Dockerfile -t vanite-explorer:local .
-NODE_NETWORK=your_node_network TUNNEL_NETWORK=your_connector_network \
+VANITE_TRUSTED_PROXY=your_ingress_proxy_ip NODE_NETWORK=your_node_network TUNNEL_NETWORK=your_connector_network \
   docker compose -f web/compose.yaml up -d
 ~~~
 
-The default upstream is `http://node:9944`. Set `VANITE_RPC` if the node uses a different Docker service name. Point the tunnel's published application at `http://vanite-explorer:8080`. Both endpoints use private Docker networking. Port 8080 serves the explorer and port 9944 belongs to the node.
+For proxied traffic, set `VANITE_TRUSTED_PROXY` to the exact connecting proxy IP and configure that proxy to replace the forwarded client address. Waitress accepts one trusted hop. The explorer groups IPv6 clients by /64, allows a burst of six state lookups per client, and replenishes one lookup every four seconds. Indexed blocks and transactions use SQLite.
+
+The default upstream is `http://node:9946`. Set `VANITE_RPC` if the node uses a different Docker service name. Point the tunnel's published application at `http://vanite-explorer:8080`. Both endpoints use private Docker networking. Port 8080 serves the explorer and port 9946 belongs to the node.
 
 ## Public reads
 

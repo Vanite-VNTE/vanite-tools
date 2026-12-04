@@ -2,14 +2,7 @@
 
 ## Vanite Desktop
 
-Download the **Vanite Desktop** archive for Windows or Linux x86-64 from [GitHub Releases](https://github.com/Vanite-VNTE/vanite-tools/releases).
-Compare its SHA-256 with `SHA256SUMS`, extract the full archive, and start
-`vanite-desktop.exe` on Windows or `./vanite-desktop` on Linux. The archive
-includes the graphical app and the native CPU/OpenCL worker.
-
-Start a synced [Vanite testnet node](https://github.com/Vanite-VNTE/vanite-node/releases)
-and use **Node settings** to choose its RPC URL. The default is
-`http://127.0.0.1:9944`. The desktop app verifies the testnet genesis.
+The desktop and CLI default to `~/.vanite-v3` for local v3 profiles. Build the local `testnet-v3` node and start it with `--chain local-v3 --no-mdns`. Run the desktop from this source checkout. The wallet signs and submits through the full node at `http://127.0.0.1:9946`. The node selected in **Node settings** supplies mining work and public listings.
 
 - **Wallet** shows spendable and locked test VNTE, the receiving address, and
   account activity from the selected chain. Review the amount, recipient, and
@@ -32,7 +25,7 @@ the portable archive.
 
 ## Reference commands
 
-Three applications connect to a Vanite full node. The miner searches for blocks and optional vanity addresses, the wallet manages test VNTE and bounty settlement, and the explorer reads the selected chain. All three pin the v2 genesis and default to `http://127.0.0.1:9944`. [Node software](https://github.com/Vanite-VNTE/vanite-node) · [Protocol](https://github.com/Vanite-VNTE/vanite-docs)
+Three applications connect to a Vanite full node. The miner searches for blocks and optional vanity addresses, the wallet manages test VNTE and bounty settlement, and the explorer reads the selected chain. All three pin the local v3 genesis and default to `http://127.0.0.1:9946`. [Node software](https://github.com/Vanite-VNTE/vanite-node) · [Protocol](https://github.com/Vanite-VNTE/vanite-docs)
 
 ## Installation
 
@@ -60,7 +53,7 @@ With `--gui`, explicit `--rpc`, `--backend`, `--device` and `--recipient` overri
 
 ### Search for a friend
 
-1. **Owner.** Run `vanite-wallet create-request my-request` offline. Send the finder only `my-request/public-request.json` and the prefix you want. Keep the original folder private. It holds your recovery key.
+1. **Owner.** Run `vanite-wallet create-request my-request --prefix cafe` offline. Send the finder only `my-request/public-request.json` with its approved pattern. Keep the original folder private. It holds your recovery key.
 2. **Finder.** Run `vanite-miner --prefix cafe --public-request public-request.json`, substituting the owner's prefix and file. The miner keeps searching for blocks with your usual reward address. When it reports a match, send the owner the `receipt-….json` file at the path printed in the `vanity_match` event. Ctrl+C stops the miner.
 3. **Owner.** Run `vanite-wallet recover-receipt my-request receipt-….json` with the actual receipt filename. Your wallet verifies the address and saves its private key inside your original folder. Creation and recovery work offline. This direct search has no bounty or fee.
 
@@ -80,14 +73,18 @@ vanite-wallet recover 0x<opening-id>
 vanite-wallet resume
 ~~~
 
-Amounts are in VNTE. The wallet signs locally and defaults to `~/.vanite`. Claims require funds for two 1 VNTE fees. Consensus accepts a lifetime of 6–1,440 blocks. Reference finders need at least 16 blocks remaining to start a claim, plus additional time under transaction-pool load. Allow time to find the pattern, too. The buyer command checks the current minimum before signing. For an intentionally short listing, `post --allow-short-lifetime` accepts the consensus range. A reveal discloses the offset on broadcast. Payment depends on successful inclusion on the selected branch.
+Amounts are in VNTE with eight decimal places. A signed SDK transaction pays a weight and length fee. The wallet approves at most one VNTE per transaction. An opening locks at least one VNTE for 6–1,440 blocks. Reference finders allow three opening confirmations and three blocks of inclusion margin. The standard wallet recommends at least seven blocks. The `post --allow-short-lifetime` option accepts a six-block listing. A single signed claim pays the finder and records the buyer's offset. The scalar becomes public when broadcast. Payment follows the selected PoW chain.
+
+The runtime automatically refunds due bounties in bounded batches. `vanite-wallet refund ID` can settle a due record immediately upon inclusion. `recover ID` uses the buyer's journal and archive state to recover an address after pruning. `show ID --at BLOCK_HASH` reads an archived record.
+
+A direct request delivers one address. Personal mining creates a new buyer secret for each result. Backups include delivered personal keys and leave unfinished requests on their originating computer. Keep one authoritative copy of a friend's private request. Two independently restored copies of an unused split key could accept different receipts. If a v2 request directory contains several `vanity-*.hex` exports, exposure of one final key and the corresponding offset can compromise other addresses from that request.
 
 ### Reusing a v2 wallet
 
 Stop the old wallet and make a private backup of its entire directory. New wallets use an owner-only wallet directory. When restoring existing files, check the folder and backup permissions yourself (mode `0700` for private directories on Linux, or an owner-only Windows ACL). Account secrets, buyer keys and finder offsets are stored in plaintext.
 
 - **Desktop wallet.** If the original directory contains `wallet/buyer-key.json`, use `vanite-wallet --directory OLD_DIRECTORY address` and verify the receiving address. If the old directory also contains a standalone wallet, select the desktop wallet explicitly with `--directory OLD_DIRECTORY/wallet`.
-- **Standalone participant wallet.** The original directory contains a `0x…json` file named for the v2 genesis hash. Import into a fresh directory with the command below. It verifies the keys and copies the original journal, including buyer keys, finder offsets and any pending signed transaction. Import runs offline. Use `resume` when you intend to resume a pending submission.
+- **Standalone participant wallet.** The original directory contains a `0x…json` file named for the v2 genesis hash. Import into a fresh directory with the command below. It verifies the keys and copies the original journal, including buyer keys, finder offsets and any pending signed transaction. Import runs offline. The v2 journal stays under its original genesis. The v3 ledger starts with fresh balances and nonces.
 
 ~~~sh
 vanite-wallet --directory NEW_DIRECTORY import-v2 OLD_DIRECTORY --expect-address 0xYOUR_ADDRESS
@@ -98,7 +95,7 @@ Compare the result with the original receiving address before using `NEW_DIRECTO
 
 ## Explorer
 
-The public web explorer lets you look up blocks, addresses, transactions, and vanity bounties without running a node. [Open the Vanite testnet explorer](https://explorer.vanite.org/)
+The local web explorer indexes blocks, addresses, transactions and bounties. [Run the v3 explorer](web/README.md)
 
 ~~~sh
 vanite-explorer gui

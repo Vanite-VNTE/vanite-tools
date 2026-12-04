@@ -7,14 +7,14 @@ import threading
 from . import settings
 from .bounty_market import BountyMarket, SearchTarget
 from .ledger import MIN_SEARCH_BLOCKS
-from .sdk_mining import PUBLIC_V2
+from .sdk_mining import LOCAL_V3, PUBLIC_V2
 from .transport import public_origin
 
 
 def common(parser):
-    parser.add_argument("--rpc", type=public_origin, default=PUBLIC_V2.default_rpc,
+    parser.add_argument("--rpc", type=public_origin, default=LOCAL_V3.default_rpc,
                         help="HTTP(S) origin of a Vanite node")
-    parser.add_argument("--directory", type=Path, default=Path.home() / ".vanite",
+    parser.add_argument("--directory", type=Path, default=Path.home() / ".vanite-v3",
                         help="directory containing your local wallet and miner settings")
 
 
@@ -32,6 +32,9 @@ def wallet():
         commands.add_parser(name)
     request = commands.add_parser("create-request", help="create an offline split-key vanity request")
     request.add_argument("request_directory", type=Path, help="new private directory for the owner's request")
+    patterns = request.add_mutually_exclusive_group(required=True)
+    patterns.add_argument("--prefix", help="owner-approved hex prefix or mask")
+    patterns.add_argument("--suffix", help="owner-approved hex suffix or mask")
     receipt = commands.add_parser("recover-receipt", help="recover a direct vanity match offline")
     receipt.add_argument("request_directory", type=Path, help="owner's original request directory")
     receipt.add_argument("receipt", type=Path, help="match receipt returned by the finder")
@@ -46,10 +49,13 @@ def wallet():
     post.add_argument("pattern")
     post.add_argument("amount", help="bounty principal in VNTE")
     post.add_argument("lifetime", type=int, help=f"6–1440 blocks on-chain; reference finders need at least "
-                      f"{MIN_SEARCH_BLOCKS} remaining and more when the transaction pool is busy")
+                      f"{MIN_SEARCH_BLOCKS} remaining")
     post.add_argument("--allow-short-lifetime", action="store_true",
                       help="explicitly permit a protocol-valid lifetime below the reference finder's current minimum")
-    for name in ("show", "claim", "recover"):
+    show = commands.add_parser("show")
+    show.add_argument("id")
+    show.add_argument("--at", help="read the bounty at this canonical or archived block hash")
+    for name in ("claim", "recover", "refund"):
         commands.add_parser(name).add_argument("id")
     args = parser.parse_args()
     if args.gui and args.action is not None:
@@ -64,7 +70,10 @@ def wallet():
             from . import keys
             directory = args.request_directory.expanduser().resolve()
             if args.action == "create-request":
-                keys.create(directory)
+                mask = args.prefix if args.prefix is not None else args.suffix
+                from . import protocol
+                protocol.mask_match(bytes(20), mask)
+                keys.create(directory, mask=mask if args.prefix is not None else mask.rjust(40, "?"))
                 return output({"public_request": str(directory / "public-request.json")})
             return output(keys.recover(directory / "buyer-key.json", args.receipt))
         if args.action == "import-v2":
@@ -73,11 +82,14 @@ def wallet():
         if args.action == "address":
             address, _ = settings.local_wallet(args.directory)
             return output({"address": "0x" + address})
-        market = BountyMarket(PUBLIC_V2, args.rpc or PUBLIC_V2.default_rpc, args.directory)
+        market = BountyMarket(LOCAL_V3, args.rpc or LOCAL_V3.default_rpc, args.directory)
         if args.action == "show":
-            tip = market.node.tip()
             from .sdk_mining import rpc_hash
-            return output(market.node.rpc("vanity_bounty", "0x" + rpc_hash(args.id).hex(), tip["hash"]))
+            ident = "0x" + rpc_hash(args.id).hex()
+            if not args.at and ident in market.local_ids(buyers_only=True):
+                return output(market.transact("show", ident=ident))
+            at = "0x" + rpc_hash(args.at).hex() if args.at else market.node.tip()["hash"]
+            return output(market.node.rpc("vanity_bounty", ident, at))
         if args.action == "list":
             head, page, cursor = market.page()
             while True:
@@ -127,13 +139,13 @@ def miner():
             if args.public_request:
                 overrides.update(public_request=args.public_request, personal_search=True)
             return launch(None, args.directory, args.rpc, overrides=overrides, bounty_id=args.bounty)
-        url = args.rpc or PUBLIC_V2.default_rpc
+        url = args.rpc or LOCAL_V3.default_rpc
         target = SearchTarget()
         if args.bounty is not None:
-            target.select(BountyMarket(PUBLIC_V2, url, args.directory).searchable_listing(args.bounty))
+            target.select(BountyMarket(LOCAL_V3, url, args.directory).searchable_listing(args.bounty))
         options = Options(pattern or "", url, args.backend or "cpu", args.device or "0",
                           args.recipient or "", bool(pattern), args.public_request or "", kind)
-        run_session(PUBLIC_V2, args.directory, options, threading.Event(),
+        run_session(LOCAL_V3, args.directory, options, threading.Event(),
                     lambda event: print(json.dumps(event), flush=True), target)
     except KeyboardInterrupt:
         return

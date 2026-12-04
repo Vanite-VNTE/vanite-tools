@@ -11,13 +11,13 @@ from functools import lru_cache
 from urllib.parse import urlsplit
 
 from vanite.chain_records import GENESIS_TIME, decode_block, decode_tx  # also used by the explorer's fixtures
-from vanite.sdk_mining import PUBLIC_V2
+from vanite.sdk_mining import LOCAL_V3
 
-GENESIS = "0x" + PUBLIC_V2.chain_id.hex()
+GENESIS = "0x" + LOCAL_V3.chain_id.hex()
 HASH = re.compile(r"0x[0-9a-f]{64}")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 READ_METHODS = {"vanity_tip", "chain_getBlockHash", "chain_getBlock", "system_health",
-                "vanity_issuance", "vanity_account", "vanity_bounty"}
+                "vanity_outcomes", "vanity_issuance", "vanity_account", "vanity_bounty"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS blocks(
  height INTEGER PRIMARY KEY, hash TEXT UNIQUE NOT NULL, parent TEXT NOT NULL, stamp INTEGER NOT NULL,
@@ -60,7 +60,7 @@ class Node:
         conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
         try:
             body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)).encode()
-            conn.request("POST", "/", body, {"Content-Type":"application/json", "Host":"127.0.0.1:9944"})
+            conn.request("POST", "/", body, {"Content-Type":"application/json", "Host":f"127.0.0.1:{self.port}"})
             res = conn.getresponse()
             data = res.read(2300001)
             if res.status != 200 or len(data) > 2300000:
@@ -136,7 +136,8 @@ class Index:
                 found = self.node.rpc("chain_getBlock", current)
                 if not found:
                     return False
-                row, transactions = decode_block(current, found["block"])
+                outcomes = self.node.rpc("vanity_outcomes", current) if found["block"]["extrinsics"] else []
+                row, transactions = decode_block(current, found["block"], outcomes=outcomes)
                 if row[0] != number:
                     raise ValueError("Unexpected block height")
                 rows.append((row, transactions))

@@ -36,7 +36,8 @@ def activity_page(node, address, head, before, cancel, size=32):
         if cancel.is_set():
             return [], None
         block = node.rpc("chain_getBlock", block_hash)["block"]
-        row, txs = decode_block(block_hash, block, chain_id=node.chain_id)
+        outcomes = node.rpc("vanity_outcomes", block_hash) if block["extrinsics"] else []
+        row, txs = decode_block(block_hash, block, chain_id=node.chain_id, outcomes=outcomes)
         if row[0] != height:
             raise ValueError("The node returned an unexpected block height.")
         for tx in reversed(txs):

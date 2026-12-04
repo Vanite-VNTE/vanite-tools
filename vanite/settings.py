@@ -32,6 +32,8 @@ def local_wallet(directory):
     public = transport.decode((wallet / "public-request.json").read_bytes())
     key_file = wallet / "buyer-key.json"
     secret = transport.decode(key_file.read_bytes())
+    if secret.get("purpose") == "direct-v3" or public.get("purpose") == "direct-v3":
+        raise ValueError("A single-use vanity request cannot serve as a participant account.")
     point = public_from_secret(int(secret["private_key"], 16))
     if ref.encode(point).hex() != public["public_key"] or secret["public_key"] != public["public_key"]:
         raise ValueError("The wallet's private and public key files do not match.")

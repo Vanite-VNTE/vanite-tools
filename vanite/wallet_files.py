@@ -57,6 +57,8 @@ def create_wallet(directory, *, key_file=None):
                 raise ValueError
             text = raw.decode("utf-8-sig").strip()
             record = transport.decode(text.encode()) if text.startswith("{") else {"private_key": text}
+            if record.get("purpose") == "direct-v3":
+                raise ValueError("Use the recovered vanity key export.")
             value = record["private_key"].strip().lower().removeprefix("0x")
             if not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise ValueError
@@ -85,7 +87,7 @@ def _backup_name(name, chain):
     journal = rf"(?:0x{chain}|match-[0-9a-f]{{64}}|buyer-[0-9a-f]{{64}})\.json"
     return re.fullmatch(
         rf"(?:wallet/(?:{root_key}|bounties/{chain}/{journal})"
-        rf"|{chain}/(?:vanity/wallet/(?:{root_key}|receipts/{receipt})|friend-receipts/{receipt}))", name
+        rf"|{chain}/(?:vanity/wallet/(?:{root_key}|requests/(?:02|03)[0-9a-f]{{64}}/{root_key}|receipts/{receipt})|friend-receipts/{receipt}))", name
     )
 
 
@@ -113,6 +115,19 @@ def backup_wallet(directory, chain, destination, password):
                     raise ValueError("A wallet file is linked outside its folder.")
                 with path.open("rb") as stream:
                     raw = stream.read(MAX_BACKUP - size + 1)
+                if path.name == "buyer-key.json" and transport.decode(raw).get("purpose") == "direct-v3":
+                    with FileLease(path, wait=5):
+                        raw = path.read_bytes()
+                        record = transport.decode(raw)
+                        if "used_address" not in record or "private_key" in record:
+                            from hashlib import sha256
+                            public = protocol.unhex(record["public_key"], 33)
+                            receipt = root / "receipts" / ("receipt-" + sha256(public).hexdigest() + ".json")
+                            if not receipt.is_file():
+                                # Only a delivered address may travel to a second wallet installation.
+                                continue
+                            keys._recover_locked(path, receipt, None, seal_only=True)
+                            raw = path.read_bytes()
                 size += len(raw)
                 if size > MAX_BACKUP:
                     raise ValueError("The wallet files are too large for a single backup.")
@@ -122,10 +137,36 @@ def backup_wallet(directory, chain, destination, password):
     encrypted = MAGIC + salt + nonce + _cipher(password, salt).encrypt(nonce, payload, MAGIC)
     if len(encrypted) > MAX_BACKUP:
         raise ValueError("The wallet files are too large for a single backup.")
-    with Path(destination).open("xb") as stream:
-        stream.write(encrypted)
-        stream.flush()
-        os.fsync(stream.fileno())
+    # Publish the completed inode without replacing an existing destination.
+    # Keep owner-only access from the first written byte through publication.
+    destination = Path(destination)
+    with TemporaryDirectory(dir=destination.parent) as scratch:
+        private = keys.private_directory(Path(scratch) / "private")
+        staged = private / "backup"
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            if os.name == "nt":
+                import ctypes
+                import msvcrt
+                volume_flags = ctypes.c_uint32()
+                handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+                supports_acl = ctypes.windll.kernel32.GetVolumeInformationByHandleW(
+                    handle, None, 0, None, None, ctypes.byref(volume_flags), None, 0)
+                if not supports_acl or not volume_flags.value & 0x8:  # FILE_PERSISTENT_ACLS
+                    raise PermissionError("Choose a backup destination that supports Windows file permissions.")
+            else:
+                mode = os.fstat(stream.fileno())
+                if mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
+                    raise PermissionError("The destination cannot enforce owner-only backup permissions.")
+            stream.write(encrypted)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            keys.owner_acl(staged, directory=False)
+            # Windows rename on the same volume preserves the protected ACL and rejects an existing path.
+            staged.rename(destination)
+        else:
+            os.link(staged, destination)
     return address
 
 
@@ -150,7 +191,13 @@ def restore_wallet(source, directory, chain, password):
         for name, encoded in files.items():
             path = stage.joinpath(*PurePosixPath(name).parts)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            keys.replace_private(path, b64decode(encoded, validate=True))
+            raw = b64decode(encoded, validate=True)
+            if path.name == "buyer-key.json" and ("/requests/" in name or transport.decode(raw).get("purpose") == "direct-v3"):
+                record = transport.decode(raw)
+                if ("private_key" in record or record.get("purpose") != "direct-v3" or
+                        not record.get("used_address") or not record.get("recovered_key")):
+                    raise ValueError("A portable backup cannot restore an unconsumed vanity request.")
+            keys.replace_private(path, raw)
         if open_wallet(stage) != receiving_address(payload.get("address", "")):
             raise ValueError("The backup address does not match the recovered key.")
 
