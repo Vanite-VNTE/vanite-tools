@@ -34,6 +34,14 @@ input { flex:1; min-width:0; background:transparent; border:0; padding:.76rem .8
 input:focus-visible { outline:none; }
 button { min-height:44px; cursor:pointer; color:white; background:#194d64; font:600 .94rem var(--sans); padding:.55rem 1.05rem; border:0; }
 button:hover { background:#0c394e; }
+.claim-form,.claim-result { padding:1rem clamp(1rem,3vw,2rem) 1.5rem; }
+.claim-form { max-width:46rem; }
+.claim-form input[name="address"] { width:100%; min-height:44px; border:1px solid #899ea4; border-radius:.33rem; background:white; font-family:var(--mono); }
+.claim-form input:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+.claim-form button { display:block; margin-top:1rem; border-radius:.33rem; }
+.claim-form button:disabled { background:#50656e; cursor:default; }
+.claim-form .notice { margin-block:1rem 0; }
+.claim-result .view { display:inline-block; margin-top:1rem; }
 .chain-status,.caption { color:var(--muted); font-size:.88rem; margin:.5rem 0 1rem; }
 .dot { display:inline-block; width:.56rem; height:.56rem; border-radius:50%; background:#95620d; margin-right:.28rem; }
 .dot.on { background:#287a60; }
@@ -93,7 +101,7 @@ footer { color:#d3e1e6; background:var(--navy); }
   .wrap { width:calc(100% - 2rem); }
   .mast { flex-wrap:wrap; gap:0 1rem; padding-top:.7rem; }
   .brand { min-height:2.3rem; }
-  nav { order:3; width:100%; gap:1.4rem; }
+  nav { order:3; width:100%; flex-wrap:wrap; column-gap:clamp(.65rem,3.2vw,1.4rem); row-gap:0; }
   nav a { min-height:2.95rem; }
   .heading { display:block; }
   .heading form { width:100%; margin-top:1.05rem; }
@@ -111,7 +119,7 @@ footer { color:#d3e1e6; background:var(--navy); }
   .foot { gap:.7rem 1rem; }
 }
 @media (max-width:390px) {
-  nav { gap:1rem; } nav a { font-size:.87rem; }
+  nav { column-gap:.75rem; } nav a { font-size:.87rem; }
   .wrap { width:calc(100% - 1.5rem); }
   .net-tag { padding:.2rem .48rem; }
 }

@@ -42,6 +42,8 @@ class UpstreamError(Exception):
 
 
 class Node:
+    methods = READ_METHODS
+
     def __init__(self, address):
         url = urlsplit(address)
         if url.scheme != "http" or not url.hostname or url.path not in ("", "/") or url.query or url.username or url.password:
@@ -53,7 +55,7 @@ class Node:
         self.replenished = time.monotonic()
 
     def rpc(self, method, *params):
-        if method not in READ_METHODS:
+        if method not in self.methods:
             raise ValueError("Unsupported read method")
         if not self.slots.acquire(timeout=2):
             raise UpstreamError("The node is busy.")
@@ -67,7 +69,7 @@ class Node:
                 raise UpstreamError("The node did not return a usable response.")
             msg = json.loads(data)
             if msg.get("id") != 1 or msg.get("jsonrpc") != "2.0" or "result" not in msg:
-                raise UpstreamError("The node could not serve this read.")
+                raise UpstreamError("The node could not serve this request.")
             return msg["result"]
         except (OSError, ValueError, http.client.HTTPException) as exc:
             raise UpstreamError("The node is temporarily unavailable.") from exc

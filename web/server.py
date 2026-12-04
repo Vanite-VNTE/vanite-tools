@@ -1,9 +1,10 @@
-"""Read-only WSGI frontend for the Vanite chain index."""
+"""WSGI frontend for the Vanite chain index and opt-in testnet faucet."""
 from collections import OrderedDict
 import ipaddress
 import json
 import logging
 import os
+import re
 import threading
 import time
 from contextlib import closing
@@ -13,6 +14,7 @@ from urllib.parse import parse_qs
 
 from . import data, pages
 from .chain import Index, Node, UpstreamError, connect
+from .faucet import ClaimError, Faucet, client_ip
 
 STATIC = Path(__file__).with_name("static")
 ASSETS = {"explorer.css":"text/css", "explorer.js":"text/javascript", "vanite.png":"image/png"}
@@ -21,8 +23,10 @@ RECORDS = {"block", "tx", "address", "bounty"}
 
 
 class Explorer:
-    def __init__(self, index):
+    def __init__(self, index, faucet=None, *, proxied=False):
         self.index = index
+        self.faucet = faucet
+        self.proxied = proxied
         self.clients = OrderedDict()
         self.lock = threading.Lock()
 
@@ -82,15 +86,50 @@ class Explorer:
             return 200, record if api else pages.record(kind, record, meta), []
         raise data.PageError(404, "This page does not exist.")
 
+    def faucet_page(self, env, path):
+        if self.faucet is None:
+            raise data.PageError(503, "This explorer has no faucet configured.")
+        if path != "/faucet":
+            match = re.fullmatch(r"/faucet/receipt/([0-9a-f]{32})", path)
+            if not match:
+                raise data.PageError(404, "This faucet page does not exist.")
+            return 200, pages.faucet_receipt(self.faucet.receipt(match[1])), []
+        state = self.faucet.info()
+        ip = client_ip(env, self.proxied)
+        now = int(time.time())
+        token = self.faucet.token(ip, now)
+        if env["REQUEST_METHOD"] != "POST":
+            return 200, pages.faucet(state, token), []
+        if env.get("CONTENT_TYPE", "").split(";")[0].strip() != "application/x-www-form-urlencoded":
+            raise data.PageError(415, "Submit the receiving address through the faucet form.")
+        size = env.get("CONTENT_LENGTH", "")
+        if not size.isdecimal() or not 0 < int(size) <= 512:
+            raise data.PageError(400, "Invalid faucet form size.")
+        values = parse_qs(env["wsgi.input"].read(int(size)).decode("ascii"), strict_parsing=True,
+                          max_num_fields=2, keep_blank_values=True)
+        if set(values) != {"address", "token"} or any(len(v) != 1 for v in values.values()):
+            raise data.PageError(400, "The faucet needs one receiving address.")
+        if not self.faucet.valid_token(ip, values["token"][0], now):
+            raise data.PageError(403, "Your faucet form expired or your connection changed. Reload the faucet and try again.")
+        address = values["address"][0]
+        try:
+            ident = self.faucet.reserve(ip, address, now)
+        except ClaimError as exc:
+            headers = [("Retry-After", str(exc.retry))] if exc.retry else []
+            return exc.code, pages.faucet(self.faucet.info(), token, recipient=address, error=str(exc),
+                                          retry=now + exc.retry if exc.retry else None, receipt=exc.receipt), headers
+        return 303, "", [("Location", "/faucet/receipt/" + ident)]
+
     def __call__(self, env, start):
         path = env["PATH_INFO"]
         api = path == "/api" or path.startswith("/api/") or path in ("/readyz","/healthz")
         code, extra, cache = 200, [], "no-store"
         content_type = "application/json" if api else "text/html"
         try:
-            if env["REQUEST_METHOD"] not in ("GET", "HEAD"):
-                extra.append(("Allow","GET, HEAD"))
-                raise data.PageError(405, "This explorer accepts read-only requests.")
+            methods = ("GET", "HEAD", "POST") if path == "/faucet" else ("GET", "HEAD")
+            if env["REQUEST_METHOD"] not in methods:
+                extra.append(("Allow",", ".join(methods)))
+                raise data.PageError(405, "This page does not accept that request method.")
             if len(path) > 160 or len(env.get("QUERY_STRING","")) > 260:
                 raise data.PageError(400, "The requested URL is too long.")
             if path.startswith("/assets/") and path[8:] in ASSETS:
@@ -98,6 +137,8 @@ class Explorer:
                 body, content_type, cache = (STATIC/name).read_bytes(), ASSETS[name], "public, max-age=300"
             elif path == "/healthz":
                 body = {"service":"vanite-explorer","up":True}
+            elif path == "/faucet" or path.startswith("/faucet/"):
+                code, body, extra = self.faucet_page(env, path)
             else:
                 if api and path.startswith("/api"):
                     path = path[4:] or "/"
@@ -140,7 +181,9 @@ def main():
     if proxy:
         options.update(trusted_proxy=str(ipaddress.ip_address(proxy)), trusted_proxy_count=1,
                        trusted_proxy_headers={"x-forwarded-for"})
-    serve(Explorer(index), host=os.getenv("VANITE_BIND","127.0.0.1"), port=int(os.getenv("PORT","8080")),
+    faucet_db = os.getenv("VANITE_FAUCET_DB")
+    app = Explorer(index, Faucet(Path(faucet_db)) if faucet_db else None, proxied=bool(proxy))
+    serve(app, host=os.getenv("VANITE_BIND","127.0.0.1"), port=int(os.getenv("PORT","8080")),
           threads=6, connection_limit=96, channel_timeout=20, max_request_header_size=12288,
           max_request_body_size=1024, ident="Vanite Explorer", **options)
 

@@ -6,8 +6,10 @@
 !vanite/sdk_mining.py
 !vanite/sdk_tx.py
 !vanite/transport.py
+!vanite/ownership.py
 !web/
 !web/*.py
 !web/requirements.txt
+!web/faucet-requirements.txt
 !web/static/
 !web/static/*

@@ -27,6 +27,14 @@ For proxied traffic, set `VANITE_TRUSTED_PROXY` to the exact connecting proxy IP
 
 The default upstream is `http://node:9946`. Set `VANITE_RPC` if the node uses a different Docker service name. Point the tunnel's published application at `http://vanite-explorer:8080`. Both endpoints use private Docker networking. Port 8080 serves the explorer and port 9946 belongs to the node.
 
+## Testnet faucet
+
+Open **Faucet** in the explorer to request 100 test VNTE for a receiving address. A successful payout starts a rolling 24-hour cooldown for that IP. Visitors sharing a public IP share its allowance. The claim receipt tracks the transfer through inclusion and two further blocks. Unfunded and failed requests leave the allowance available.
+
+The Compose stack starts a payout worker on the node network. It generates a fresh secp256k1 key in the persistent `faucet-key` volume on first use. Only the worker mounts that volume. Fund the public address shown on `/faucet` with test VNTE for payouts and SDK fees. Back up the key and `faucet-claims` volumes together and retain them across deployments. The worker checks the selected genesis, runtime, fee and account balance before sending. It journals the exact signed transaction before broadcast so a restart can resume it.
+
+The web process keeps keyed IP hashes in the claims database. Completed claims release their IP hash after 24 hours and receipts expire after seven days. For the public deployment, configure the exact tunnel IP in `VANITE_TRUSTED_PROXY`. Faucet forms require the forwarded address resolved by Waitress from that trusted connection. A standalone read-only explorer can omit `VANITE_FAUCET_DB`.
+
 ## Public reads
 
 | Path | Result |

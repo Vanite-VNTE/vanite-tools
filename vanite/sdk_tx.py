@@ -12,6 +12,18 @@ def digest(data):
     return blake2b(data, digest_size=32).digest()
 
 
+def local_sign(op, key, **args):
+    """Sign with the local libsecp256k1 implementation used by Vanite wallets."""
+    from coincurve import PrivateKey
+    secret = PrivateKey(bytes.fromhex(key))
+    if op == "public":
+        public = secret.public_key.format()
+        return {"public": public.hex(), "address": "0x" + protocol.address(protocol.decode(public)).hex()}
+    if op == "sign":
+        return secret.sign_recoverable(digest(bytes.fromhex(args["payload"])), hasher=None).hex()
+    raise ValueError("Unknown wallet signing operation.")
+
+
 def bounty_id(genesis, sender, terms, nonce):
     data = b"Vanite/v3/bounty\0" + genesis + sender + terms + nonce.to_bytes(8, "little")
     return "0x" + digest(data).hex()

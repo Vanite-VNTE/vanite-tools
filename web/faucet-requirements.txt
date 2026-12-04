@@ -1,0 +1,2 @@
+# CPython 3.11 Linux wheels used by the faucet container.
+coincurve==21.0.0 --hash=sha256:9070804d7c71badfe4f0bf19b728cfe7c70c12e733938ead6b1db37920b745c0 --hash=sha256:07cda058d9394bea30d57a92fdc18ee3ca6b5bc8ef776a479a2ffec917105836

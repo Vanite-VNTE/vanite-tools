@@ -73,7 +73,8 @@ def section(title, content, more=None):
 def layout(title, body, selected="", meta=None, live=False, query=""):
     nav = "".join(f'<a href="{url}"' + (' aria-current="page"' if key == selected else "") + f'>{name}</a>'
                   for key,url,name in [("overview","/","Overview"),("blocks","/blocks","Blocks"),
-                                       ("transactions","/transactions","Transactions"),("bounties","/bounties","Bounties")])
+                                       ("transactions","/transactions","Transactions"),("bounties","/bounties","Bounties"),
+                                       ("faucet","/faucet","Faucet")])
     status = meta["status"] if meta else "Testnet"
     status_css = "online" if status == "Live" else "pending"
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -92,6 +93,52 @@ def layout(title, body, selected="", meta=None, live=False, query=""):
 
 def metrics(items):
     return '<dl class="metrics">' + "".join(f'<div><dt>{e(k)}</dt><dd>{v}</dd></div>' for k,v in items) + '</dl>'
+
+
+def faucet(state, token, *, recipient="", error="", receipt=None, retry=None):
+    active = state["online"] and state["funded"] and bool(token)
+    hint = ""
+    if not state["online"]:
+        hint = "The faucet is connecting to its node. Check back shortly."
+    elif not state["funded"]:
+        hint = "Waiting for funding. Refresh this page after the faucet is topped up."
+    feedback = ""
+    if error:
+        message = e(error)
+        if retry:
+            message += " You can claim again at " + clock(retry) + "."
+        if receipt:
+            message += " " + link("/faucet/receipt/" + receipt, "View your claim")
+        feedback = f'<p id="claim-error" class="notice" role="alert">{message}</p>'
+    form = f'''<form class="claim-form" method="post" action="/faucet">
+<p id="claim-limit">Claim <strong>100 test VNTE</strong> once every 24 hours per IP address. The faucet pays the transaction fee.</p>
+<label for="recipient">Your Vanite receiving address</label>
+<input id="recipient" name="address" value="{e(recipient)}" required minlength="42" maxlength="42" pattern="0x[0-9a-fA-F]{{40}}" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="0x…" aria-describedby="claim-limit{' claim-error' if error else ''}">
+<input type="hidden" name="token" value="{e(token)}">
+{feedback}{'<p class="notice" role="status">'+e(hint)+'</p>' if hint else ''}
+<button type="submit"{'' if active else ' disabled'}>Claim 100 test VNTE</button></form>'''
+    funding = details([("Faucet balance", coins(state["balance"]) + " test VNTE"),
+                       ("Funding address", identifier(state["address"], "address", full=True))])
+    return layout("Testnet faucet", section("Request test VNTE", form) + section("Fund the faucet", funding), "faucet")
+
+
+def faucet_receipt(claim):
+    status = claim["status"]
+    messages = {"queued": "Your request is queued for the faucet.",
+                "signed": "Your transfer is pending confirmation on the testnet.",
+                "paid": "The faucet sent 100 test VNTE to your address.",
+                "failed": "The payout did not complete. You can make a new claim."}
+    fields = [("Receiving address", identifier(claim["recipient"], "address", full=True)),
+              ("Payout", "100 test VNTE")]
+    if claim["txid"] and status == "paid":
+        fields.append(("Transaction", identifier(claim["txid"], "tx", full=True)))
+    if status == "paid":
+        fields.append(("Next claim", clock(claim["finished"] + 86400)))
+    target = "/faucet/receipt/" + claim["id"]
+    action = (link(target, "Refresh claim status", "view") if status in ("queued", "signed") else
+              link("/faucet", "Back to faucet", "view"))
+    body = '<p role="status">' + e(messages[status]) + '</p>' + details(fields) + action
+    return layout("Faucet claim", section("Claim status", '<div class="claim-result">' + body + '</div>'), "faucet")
 
 
 def overview(data):

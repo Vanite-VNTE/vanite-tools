@@ -11,6 +11,7 @@ from . import protocol as ref
 from . import settings, transport
 from .ownership import FileLease
 from .sdk_mining import PUBLIC_V3, SdkMiningNode, rpc_hash
+from .sdk_tx import local_sign as desktop_sign
 
 # FRAME Twox128("Bounties") for both the pallet name and the storage map name.
 STORAGE_PREFIX = "0x" + "a37f719efab16103103a0c8c2c784ce1" * 2
@@ -58,19 +59,6 @@ class Bounty:
 def coins(atoms):
     whole, remainder = divmod(atoms, 100_000_000)
     return f"{whole}.{remainder:08d}".rstrip("0").rstrip(".") if remainder else str(whole)
-
-
-def desktop_sign(op, key, **args):
-    """The SDK wallet's signer interface, using local libsecp256k1 on Windows."""
-    from coincurve import PrivateKey
-    secret = PrivateKey(bytes.fromhex(key))
-    public = secret.public_key.format()
-    if op == "public":
-        return {"public": public.hex(), "address": "0x" + ref.address(ref.decode(public)).hex()}
-    if op == "sign":
-        payload = bytes.fromhex(args["payload"])
-        return secret.sign_recoverable(blake2b(payload, digest_size=32).digest(), hasher=None).hex()
-    raise ValueError("Unknown wallet signing operation.")
 
 
 class SearchTarget:
