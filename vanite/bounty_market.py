@@ -10,7 +10,7 @@ from .ledger import MIN_SEARCH_BLOCKS
 from . import protocol as ref
 from . import settings, transport
 from .ownership import FileLease
-from .sdk_mining import LOCAL_V3, SdkMiningNode, rpc_hash
+from .sdk_mining import PUBLIC_V3, SdkMiningNode, rpc_hash
 
 # FRAME Twox128("Bounties") for both the pallet name and the storage map name.
 STORAGE_PREFIX = "0x" + "a37f719efab16103103a0c8c2c784ce1" * 2
@@ -98,7 +98,7 @@ class BountyMarket:
         self.node = SdkMiningNode(url, network.chain_id)
         # Only the operator's validating full node may receive a signed wallet action.
         # Its fixed loopback endpoint is independent of the mining and listing URL.
-        self.wallet_node = SdkMiningNode(LOCAL_V3.default_rpc, network.chain_id)
+        self.wallet_node = SdkMiningNode(PUBLIC_V3.default_rpc, network.chain_id)
         self.directory = Path(directory)
         self.vault = settings.wallet_directory(self.directory) / "bounties" / network.chain_id.hex()
 

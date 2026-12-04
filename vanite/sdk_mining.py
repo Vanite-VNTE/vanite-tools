@@ -1,6 +1,7 @@
 """Mining jobs and block acknowledgments for the VanityPoW SDK JSON-RPC."""
 from dataclasses import dataclass
 from hashlib import blake2b
+import os
 import time
 
 from .protocol import unhex
@@ -12,13 +13,27 @@ from . import transport
 class SdkNetwork:
     chain_id: bytes
     default_rpc: str
+    genesis_time: int = 0
 
 
 PUBLIC_V2 = SdkNetwork(
     bytes.fromhex("695032bed18c99235e1f373a0621dadaebf0bbbcfc51e863dfbb26c58f50c290"),
     "http://127.0.0.1:9944",
+    1796249768,
 )
-LOCAL_V3 = SdkNetwork(bytes.fromhex("0dbc02ba297bf231e33bb7bd4f37a89812d1f666536efa8f8efc90eff796e804"), "http://127.0.0.1:9946")
+LOCAL_V3 = SdkNetwork(bytes.fromhex("0dbc02ba297bf231e33bb7bd4f37a89812d1f666536efa8f8efc90eff796e804"), "http://127.0.0.1:9946", 1796342400)
+PUBLIC_V3 = SdkNetwork(bytes.fromhex("0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1"), "http://127.0.0.1:9946", 1796400000)
+
+
+def selected_network(profile):
+    if profile == "public-v3":
+        return PUBLIC_V3
+    if profile == "local-v3":
+        return LOCAL_V3
+    raise ValueError("VANITE_NETWORK must be public-v3 or local-v3.")
+
+
+V3_NETWORK = selected_network(os.environ.get("VANITE_NETWORK", "public-v3"))
 
 MAX_BLOCK = 1024 * 1024  # vanity_submitWork takes at most one MiB before hex encoding.
 

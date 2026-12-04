@@ -6,13 +6,13 @@ import re
 import threading
 
 from .bounty_market import coins
-from .sdk_mining import LOCAL_V3, SdkMiningNode, rpc_hash
+from .sdk_mining import V3_NETWORK, SdkMiningNode, rpc_hash
 from .transport import public_origin
 
 
 class Explorer:
     def __init__(self, url):
-        self.node = SdkMiningNode(url, LOCAL_V3.chain_id)
+        self.node = SdkMiningNode(url, V3_NETWORK.chain_id)
 
     def query(self, kind, value=None):
         tip = self.node.tip()
@@ -147,7 +147,7 @@ def window(explorer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rpc", type=public_origin, default=LOCAL_V3.default_rpc)
+    parser.add_argument("--rpc", type=public_origin, default=V3_NETWORK.default_rpc)
     commands = parser.add_subparsers(dest="kind")
     for name in ("gui", "recent", "overview"):
         commands.add_parser(name)

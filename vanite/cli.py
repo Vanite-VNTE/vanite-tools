@@ -7,12 +7,12 @@ import threading
 from . import settings
 from .bounty_market import BountyMarket, SearchTarget
 from .ledger import MIN_SEARCH_BLOCKS
-from .sdk_mining import LOCAL_V3, PUBLIC_V2
+from .sdk_mining import V3_NETWORK, PUBLIC_V2
 from .transport import public_origin
 
 
 def common(parser):
-    parser.add_argument("--rpc", type=public_origin, default=LOCAL_V3.default_rpc,
+    parser.add_argument("--rpc", type=public_origin, default=V3_NETWORK.default_rpc,
                         help="HTTP(S) origin of a Vanite node")
     parser.add_argument("--directory", type=Path, default=Path.home() / ".vanite-v3",
                         help="directory containing your local wallet and miner settings")
@@ -83,7 +83,7 @@ def wallet():
         if args.action == "address":
             address, _ = settings.local_wallet(args.directory)
             return output({"address": "0x" + address})
-        market = BountyMarket(LOCAL_V3, args.rpc or LOCAL_V3.default_rpc, args.directory)
+        market = BountyMarket(V3_NETWORK, args.rpc or V3_NETWORK.default_rpc, args.directory)
         if args.action == "show":
             from .sdk_mining import rpc_hash
             ident = "0x" + rpc_hash(args.id).hex()
@@ -140,13 +140,13 @@ def miner():
             if args.public_request:
                 overrides.update(public_request=args.public_request, personal_search=True)
             return launch(None, args.directory, args.rpc, overrides=overrides, bounty_id=args.bounty)
-        url = args.rpc or LOCAL_V3.default_rpc
+        url = args.rpc or V3_NETWORK.default_rpc
         target = SearchTarget()
         if args.bounty is not None:
-            target.select(BountyMarket(LOCAL_V3, url, args.directory).searchable_listing(args.bounty))
+            target.select(BountyMarket(V3_NETWORK, url, args.directory).searchable_listing(args.bounty))
         options = Options(pattern or "", url, args.backend or "cpu", args.device or "0",
                           args.recipient or "", bool(pattern), args.public_request or "", kind)
-        run_session(LOCAL_V3, args.directory, options, threading.Event(),
+        run_session(V3_NETWORK, args.directory, options, threading.Event(),
                     lambda event: print(json.dumps(event), flush=True), target)
     except KeyboardInterrupt:
         return

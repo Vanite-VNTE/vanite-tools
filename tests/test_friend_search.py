@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from vanite import cli, keys, mining, mining_session, protocol
-from vanite.sdk_mining import LOCAL_V3, SdkMiningNode, SdkWork
+from vanite.sdk_mining import V3_NETWORK, SdkMiningNode, SdkWork
 
 
 def wallet_command(*args):
@@ -120,7 +120,7 @@ class FriendSearchTest(unittest.TestCase):
             self.skipTest("A desktop display is unavailable")
         window.withdraw()
         self.addCleanup(window.destroy)
-        app = miner_gui.MinerWindow(window, LOCAL_V3, self.finder)
+        app = miner_gui.MinerWindow(window, V3_NETWORK, self.finder)
         with patch.object(miner_gui, "launch") as launch, \
                 patch.object(sys, "argv", ["vanite-miner", "--gui", "--prefix", "cafe"]):
             cli.miner()
@@ -161,7 +161,7 @@ class FriendSearchTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("VANITE_WORKER"), "set VANITE_WORKER to exercise the native worker")
     def test_worker_finds_a_friends_address_and_mines_for_the_finder(self):
-        genesis = LOCAL_V3.chain_id
+        genesis = V3_NETWORK.chain_id
         tip = {"genesis": "0x" + genesis.hex(), "hash": "0x" + genesis.hex(), "height": 0}
         reward = "12" * 20
         proposals = {}

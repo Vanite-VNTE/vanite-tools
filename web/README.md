@@ -4,7 +4,7 @@ The explorer indexes canonical blocks from genesis, decodes native transfers and
 
 ## Run locally
 
-Use Python 3.11 or later and a synced Vanite local v3 node with archive state. From the root of vanite-tools, run
+Use Python 3.11 or later and a synced public v3 archive node. Give v3 its own index file or Docker volume. For the private rehearsal chain, set `VANITE_NETWORK=local-v3` in the explorer process. From the root of vanite-tools, run
 
 ~~~sh
 python -m pip install --require-hashes -r web/requirements.txt

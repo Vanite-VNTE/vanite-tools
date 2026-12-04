@@ -1,11 +1,11 @@
 """Read block records and native testnet transfers and bounty envelopes."""
 from . import sdk_tx
-from .sdk_mining import LOCAL_V3, _read_compact
+from .sdk_mining import V3_NETWORK, _read_compact
 
-GENESIS_TIME = 1796342400
+GENESIS_TIME = V3_NETWORK.genesis_time
 
 
-def decode_block(block_hash, block, *, chain_id=LOCAL_V3.chain_id, outcomes=None):
+def decode_block(block_hash, block, *, chain_id=V3_NETWORK.chain_id, outcomes=None):
     header = block["header"]
     height = int(header["number"], 16)
     stamp, miner = GENESIS_TIME, None
@@ -23,7 +23,7 @@ def decode_block(block_hash, block, *, chain_id=LOCAL_V3.chain_id, outcomes=None
                  for i, encoded in enumerate(block["extrinsics"])]
 
 
-def decode_tx(height, position, encoded, *, chain_id=LOCAL_V3.chain_id, outcome=None):
+def decode_tx(height, position, encoded, *, chain_id=V3_NETWORK.chain_id, outcome=None):
     raw = bytes.fromhex(encoded.removeprefix("0x"))
     tx_hash = "0x" + sdk_tx.digest(raw).hex()
     base = (height, position, tx_hash)

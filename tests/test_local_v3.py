@@ -142,10 +142,10 @@ class LocalV3Test(unittest.TestCase):
                 self.assertEqual(protocol.address(keys.public_from_secret(int(export.read_text(),16))).hex(), row["address"])
                 self.assertTrue(row["address"].startswith("a"))
 
-    @unittest.skipUnless(os.environ.get("VANITE_V3_SECOND_NODE") == "1", "requires second local validator on port 9947")
+    @unittest.skipUnless(os.environ.get("VANITE_V3_SECOND_NODE") == "1", "requires a second rehearsal validator")
     def test_validators_sync_the_same_selected_chain(self):
         primary = SdkMiningNode(LOCAL_V3.default_rpc, LOCAL_V3.chain_id)
-        secondary = SdkMiningNode("http://127.0.0.1:9947", LOCAL_V3.chain_id)
+        secondary = SdkMiningNode(os.environ.get("VANITE_V3_SECOND_RPC", "http://127.0.0.1:9947"), LOCAL_V3.chain_id)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             anchor = primary.tip()

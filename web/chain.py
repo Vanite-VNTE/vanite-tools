@@ -11,9 +11,9 @@ from functools import lru_cache
 from urllib.parse import urlsplit
 
 from vanite.chain_records import GENESIS_TIME, decode_block, decode_tx  # also used by the explorer's fixtures
-from vanite.sdk_mining import LOCAL_V3
+from vanite.sdk_mining import V3_NETWORK
 
-GENESIS = "0x" + LOCAL_V3.chain_id.hex()
+GENESIS = "0x" + V3_NETWORK.chain_id.hex()
 HASH = re.compile(r"0x[0-9a-f]{64}")
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 READ_METHODS = {"vanity_tip", "chain_getBlockHash", "chain_getBlock", "system_health",

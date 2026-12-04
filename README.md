@@ -2,7 +2,7 @@
 
 ## Vanite Desktop
 
-The desktop and CLI default to `~/.vanite-v3` for local v3 profiles. Build the local `testnet-v3` node and start it with `--chain local-v3 --no-mdns`. Run the desktop from this source checkout. The wallet signs and submits through the full node at `http://127.0.0.1:9946`. The node selected in **Node settings** supplies mining work and public listings.
+Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. Start the v0.3.0 node with `--chain public-v3 --no-mdns`. The wallet signs and submits through the validating full node at `http://127.0.0.1:9946`. The node selected in **Node settings** supplies mining work and public listings. For a private CPU rehearsal, use `--chain local-v3`, a separate data directory, and set `VANITE_NETWORK=local-v3` before launching the clients.
 
 - **Wallet** shows spendable and locked test VNTE, the receiving address, and
   account activity from the selected chain. Review the amount, recipient, and
@@ -25,7 +25,7 @@ the portable archive.
 
 ## Reference commands
 
-Three applications connect to a Vanite full node. The miner searches for blocks and optional vanity addresses, the wallet manages test VNTE and bounty settlement, and the explorer reads the selected chain. All three pin the local v3 genesis and default to `http://127.0.0.1:9946`. [Node software](https://github.com/Vanite-VNTE/vanite-node) · [Protocol](https://github.com/Vanite-VNTE/vanite-docs)
+The miner searches for blocks and optional vanity addresses, the wallet manages test VNTE and bounty settlement, and the explorer reads the selected chain. All three verify the selected v3 genesis and default to `http://127.0.0.1:9946`. [Node software](https://github.com/Vanite-VNTE/vanite-node) · [Protocol](https://github.com/Vanite-VNTE/vanite-docs)
 
 ## Installation
 

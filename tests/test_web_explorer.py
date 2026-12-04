@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from vanite import protocol, sdk_tx
 from vanite.bounty_market import desktop_sign
-from vanite.sdk_mining import LOCAL_V3, _compact
+from vanite.sdk_mining import V3_NETWORK, _compact
 from web.chain import GENESIS, GENESIS_TIME, Index, connect, decode_tx
 from web.server import Explorer
 
@@ -19,7 +19,7 @@ def ident(label):
 def signed(call):
     key = "01".zfill(64)
     sender = bytes.fromhex(desktop_sign("public", key)["address"][2:])
-    return sdk_tx.sign(call, key, sender, LOCAL_V3.chain_id, {"height": 0, "hash": GENESIS}, 0, desktop_sign)
+    return sdk_tx.sign(call, key, sender, V3_NETWORK.chain_id, {"height": 0, "hash": GENESIS}, 0, desktop_sign)
 
 
 def transfer():
@@ -107,7 +107,7 @@ class WebExplorerTest(unittest.TestCase):
         self.node.add(ident("opening"), [encoded])
         self.index.step(self.db)
         sender, nonce, _, _, _ = sdk_tx.decode(encoded)
-        opening = sdk_tx.bounty_id(LOCAL_V3.chain_id, sender, body, nonce)
+        opening = sdk_tx.bounty_id(V3_NETWORK.chain_id, sender, body, nonce)
         choices = json.loads(self.fetch("/api/search?q="+opening)["body"])
         self.assertEqual({m["type"] for m in choices["matches"]},{"Transaction","Bounty"})
         job, = json.loads(self.fetch("/api/bounties")["body"])["items"]

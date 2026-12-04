@@ -25,7 +25,7 @@ from . import protocol as ref
 from . import transport
 from .mining_session import Options, opencl_devices, run_session
 from .bounty_market import BountyMarket, SearchTarget
-from .sdk_mining import LOCAL_V3, SdkMiningNode, SdkNetwork, rpc_hash
+from .sdk_mining import V3_NETWORK, SdkMiningNode, SdkNetwork, rpc_hash
 from .wallet_gui import WalletPane
 
 
@@ -45,7 +45,7 @@ def save_options(path, options):
 
 def gui_network(manifest=None):
     if manifest is None:
-        return LOCAL_V3
+        return V3_NETWORK
     with Path(manifest).open("rb") as stream:
         raw = stream.read(16385)
     if len(raw) > 16384:
@@ -54,9 +54,9 @@ def gui_network(manifest=None):
     if isinstance(data, dict) and "chain_sha256" in data:
         unhex(data["chain_sha256"], 32)
         genesis = rpc_hash(data.get("genesis"))
-        if genesis != LOCAL_V3.chain_id:
+        if genesis != V3_NETWORK.chain_id:
             raise ValueError("The manifest belongs to a different network.")
-        return LOCAL_V3
+        return V3_NETWORK
     raise ValueError("Expected a Vanite network manifest.")
 
 
@@ -461,7 +461,7 @@ class MinerWindow:
             dialog.destroy()
 
         ttk.Button(pane, text="Local v3 node setup", command=lambda: messagebox.showinfo("Local v3 node",
-                   "Build vanite-node from the testnet-v3 branch and run vanite-node --chain local-v3 --no-mdns. "
+                   f"Run vanite-node --chain {os.environ.get('VANITE_NETWORK', 'public-v3')} --no-mdns. "
                    "Wallet actions use 127.0.0.1:9946.", parent=self.root)).grid(
             row=3, column=0, sticky="w", padx=(0, 8))
         ttk.Button(pane, text="Save connection", style="Go.TButton", command=apply).grid(

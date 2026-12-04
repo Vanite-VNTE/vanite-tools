@@ -1,3 +1,3 @@
 """Vanite testnet reference applications."""
 
-__version__ = "0.4.0.dev3"
+__version__ = "0.4.0"
