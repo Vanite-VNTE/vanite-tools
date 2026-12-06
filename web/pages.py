@@ -1,11 +1,18 @@
 """Server-rendered, shareable explorer pages. Search and navigation also work without JS."""
+import hashlib
 import math
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from html import escape
+from pathlib import Path
 from urllib.parse import quote
 from vanite.sdk_mining import PUBLIC_V3, V3_NETWORK
+from .network import WINDOWS
 
 NETWORK_LABEL = "Public testnet v3" if V3_NETWORK == PUBLIC_V3 else "Local testnet v3"
+STATIC = Path(__file__).with_name("static")
+ASSET_VERSIONS = {name: hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:12]
+                  for name in ("explorer.css", "explorer.js")}
 
 
 def e(value):
@@ -72,7 +79,7 @@ def section(title, content, more=None):
 
 def layout(title, body, selected="", meta=None, live=False, query=""):
     nav = "".join(f'<a href="{url}"' + (' aria-current="page"' if key == selected else "") + f'>{name}</a>'
-                  for key,url,name in [("overview","/","Overview"),("blocks","/blocks","Blocks"),
+                  for key,url,name in [("overview","/","Overview"),("network","/network","Network"),("blocks","/blocks","Blocks"),
                                        ("transactions","/transactions","Transactions"),("bounties","/bounties","Bounties"),
                                        ("faucet","/faucet","Faucet")])
     status = meta["status"] if meta else "Testnet"
@@ -80,7 +87,7 @@ def layout(title, body, selected="", meta=None, live=False, query=""):
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#091a29">
 <meta name="description" content="Explore blocks, transactions, VNTE addresses and vanity bounties on Vanite {NETWORK_LABEL.lower()}.">
-<link rel="icon" href="/assets/vanite.png"><link rel="stylesheet" href="/assets/explorer.css"><script defer src="/assets/explorer.js"></script>
+<link rel="icon" href="/assets/vanite.png"><link rel="stylesheet" href="/assets/explorer.css?v={ASSET_VERSIONS['explorer.css']}"><script defer src="/assets/explorer.js?v={ASSET_VERSIONS['explorer.js']}"></script>
 <title>{e(title)} · Vanite Explorer</title></head><body><a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap mast"><a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Vanite <span class="brand-sub">Explorer</span></a>
 <nav aria-label="Main navigation">{nav}</nav><span class="net-tag">{NETWORK_LABEL}</span></div></header>
@@ -163,6 +170,77 @@ def overview(data):
     body = badge + stats + chart + section("Latest blocks",blocktable(data["blocks"]),("/blocks","All blocks"))
     body += section("Latest transactions",txtable(data["transactions"]),("/transactions","All transactions"))
     return layout("Chain overview", body, "overview", meta, live=True)
+
+
+def hash_measure(value, *, rate=False, scale_for=None):
+    if value is None:
+        return "—"
+    number = Decimal(str(value))
+    magnitude = number if scale_for is None else Decimal(str(scale_for))
+    for prefix in ("", "k", "M", "G", "T", "P", "E", "Z", "Y", "R", "Q"):
+        if magnitude < Decimal("999.995") or prefix == "Q":
+            rounded = number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            return f"{rounded:,.2f} {prefix}H" + ("/s" if rate else "")
+        number /= 1000
+        magnitude /= 1000
+
+
+def network_chart(samples, key, title):
+    rate = key == "hashrate"
+    values = [sample[key] for sample in samples]
+    bottom, top = min(values), max(values)
+    margin = max((top - bottom) * .08, top * .02)
+    low, high = max(0, bottom - margin), top + margin
+    start, end = samples[0]["start_time"], samples[-1]["end_time"]
+    trace, targets = [], []
+    x = 0
+    for sample in samples:
+        next_x = 600 * (sample["end_time"] - start) / (end - start)
+        y = 160 * (high - sample[key]) / (high - low)
+        trace.append((f"M0 {y:.3f}" if not trace else f"V{y:.3f}") + f"H{next_x:.3f}")
+        label = f'#{sample["from_height"]:,}–#{sample["to_height"]:,} · {hash_measure(sample[key], rate=rate)}'
+        targets.append(f'<rect x="{x:.3f}" y="0" width="{next_x-x:.3f}" height="160"><title>{e(label)}</title></rect>')
+        x = next_x
+    axis = "".join(f"<span>{hash_measure(v, rate=rate, scale_for=high)}</span>" for v in (high, (high + low) / 2, low))
+    def tick(stamp):
+        date = datetime.fromtimestamp(stamp, timezone.utc)
+        label = date.strftime("%H:%M:%S" if end - start < 120 else "%b %d %H:%M")
+        return f'<time datetime="{date.isoformat()}">{label}</time>'
+    desc = f'{title} ranges from {hash_measure(bottom, rate=rate)} to {hash_measure(top, rate=rate)}.'
+    return f'''<figure class="trend"><figcaption id="{key}-title">{title}</figcaption>
+<div class="trend-plot"><div class="trend-axis" aria-hidden="true">{axis}</div>
+<svg viewBox="0 0 600 160" preserveAspectRatio="none" role="img" aria-labelledby="{key}-title {key}-desc">
+<desc id="{key}-desc">{desc}</desc><path class="trend-grid" d="M0 0H600 M0 80H600 M0 160H600"/>
+<path class="trend-line" d="{"".join(trace)}"/><g class="trend-targets">{"".join(targets)}</g></svg>
+<div class="trend-times">{tick(start)}{tick(end)}</div></div></figure>'''
+
+
+def network_page(values, meta):
+    nav = "".join(f'<a href="/network?blocks={n}"' + (' aria-current="true"' if n == values["window"] else "")
+                  + f'>{n:,}</a>' for n in WINDOWS)
+    controls = f'<div class="network-windows" role="group" aria-label="Block window"><span>Block window</span>{nav}</div>'
+    status = f'<p class="chain-status">{e(meta["status"])} · Indexed through {blocklink(meta["height"])} · {clock(values["end_time"])}</p>'
+    count = values["block_count"]
+    stats = metrics([("Average network hashrate", hash_measure(values["hashrate"], rate=True)),
+                     ("Next block difficulty", hash_measure(values["next_difficulty"])),
+                     ("Average difficulty", hash_measure(values["mean_difficulty"])),
+                     ("Average block time", f'{values["elapsed_seconds"] / count:,.2f} s' if count else "—")])
+    body = '<div class="network-toolbar">' + status + controls + '</div>' + stats
+    if not count:
+        body += '<p class="notice">Network averages and charts begin with the first mined block.</p>'
+        return layout("Network", body, "network", meta, live=True)
+    size = values["blocks_per_sample"]
+    grouping = "Each point covers one block." if size == 1 else f"Each point covers up to {size} consecutive blocks."
+    body += (f'<p class="caption">Based on {count:,} canonical block{"s" if count != 1 else ""}. {grouping} '
+             'Hashrate is total block work divided by elapsed time. Chart times are UTC.</p>')
+    samples = values["samples"]
+    body += ('<div class="network-charts">' + network_chart(samples, "hashrate", "Network hashrate")
+             + network_chart(samples, "mean_difficulty", "Average mining difficulty") + '</div>')
+    body += '<details class="network-data sheet"><summary>View chart data</summary>'
+    body += table(["Ending block", "End time (UTC)", "Blocks", "Average hashrate", "Average difficulty"],
+                  [(blocklink(s["to_height"]), clock(s["end_time"]), str(s["to_height"] - s["from_height"] + 1),
+                    hash_measure(s["hashrate"], rate=True), hash_measure(s["mean_difficulty"])) for s in reversed(samples)], "")
+    return layout("Network", body + "</details>", "network", meta, live=True)
 
 
 def listing(kind, data, meta):

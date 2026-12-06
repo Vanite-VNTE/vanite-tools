@@ -9,6 +9,7 @@ from vanite import protocol, sdk_tx
 from vanite.bounty_market import desktop_sign
 from vanite.sdk_mining import V3_NETWORK, _compact
 from web.chain import GENESIS, GENESIS_TIME, Index, connect, decode_tx
+from web import network, pages
 from web.server import Explorer
 
 
@@ -32,9 +33,10 @@ class Chain:
         self.hashes, self.blocks = [], {}
         self.add(GENESIS)
 
-    def add(self, block_hash, txs=()):
+    def add(self, block_hash, txs=(), *, stamp=None):
         n = len(self.hashes)
-        job = (GENESIS_TIME+n*60).to_bytes(8,"little") + bytes.fromhex("cd"*20) + protocol.encode(protocol.G) + bytes(16)
+        stamp = GENESIS_TIME + n * 60 if stamp is None else stamp
+        job = stamp.to_bytes(8,"little") + bytes.fromhex("cd"*20) + protocol.encode(protocol.G) + bytes(16)
         logs = ["0x"+(b"\x06pow_"+_compact(len(job))+job).hex()] if n else []
         self.blocks[block_hash] = {"header":{"number":hex(n),"parentHash":self.hashes[-1] if n else "0x"+"00"*32,
              "digest":{"logs":logs},"stateRoot":ident("state"),"extrinsicsRoot":ident("ext")},"extrinsics":list(txs)}
@@ -90,6 +92,59 @@ class WebExplorerTest(unittest.TestCase):
         self.assertEqual(json.loads(self.fetch("/api/tx/"+tx["hash"])["body"]), tx)
         self.assertEqual(self.fetch("/search?q="+self.native)["headers"]["Location"],"/tx/"+self.native)
         self.assertEqual(json.loads(self.fetch("/api/address/"+tx["recipient"])["body"])["free"],"9007199254740993")
+
+    def test_network_difficulty_and_hash_units(self):
+        for delta, target in ((-600, 500000), (-1, 998855), (0, 1000000), (1, 1001159), (600, 2000000)):
+            self.assertEqual(network.block_target(0, 1000 + delta, genesis_time=1000, initial=1000000), target)
+        self.assertEqual(network.block_target(0, (1 << 64) - 1), network.MAX_TARGET)
+        self.assertEqual(network.block_target((1 << 64) - 1, GENESIS_TIME), 1)
+        for value, expected in ((0, "0.00 H"), (999995, "1.00 MH"), (123456789, "123.46 MH"),
+                                (30000000000, "30.00 GH"), (1234560000000, "1.23 TH")):
+            self.assertEqual(pages.hash_measure(value), expected)
+            self.assertEqual(pages.hash_measure(value, rate=True), expected + "/s")
+        self.assertEqual(pages.hash_measure(99000000, rate=True, scale_for=2000000000), "0.10 GH/s")
+
+    def test_network_window_uses_work_over_actual_elapsed_time(self):
+        for n in range(3, 75):
+            self.node.add(ident(str(n)), stamp=GENESIS_TIME + n * 60 + n % 7)
+        while not self.index.step(self.db):
+            pass
+        values = json.loads(self.fetch("/api/network?blocks=60")["body"])
+        observed = self.db.execute("SELECT height,stamp FROM blocks WHERE height>=14 ORDER BY height").fetchall()
+        work = sum(network.difficulty(b["height"], b["stamp"]) for b in observed[:-1])
+        elapsed = observed[-1]["stamp"] - observed[0]["stamp"]
+        self.assertEqual((values["block_count"], values["work"], values["elapsed_seconds"]), (60, str(work), elapsed))
+        self.assertEqual(values["hashrate"], work / elapsed)
+        self.assertEqual(values["mean_difficulty"], work / 60)
+        self.assertNotAlmostEqual(values["hashrate"], sum(s["hashrate"] for s in values["samples"]) / 60, places=10)
+        self.assertEqual(values["hash"], self.node.hashes[-1])
+        partial = json.loads(self.fetch("/api/network?blocks=1440")["body"])
+        self.assertEqual(partial["block_count"], 74)
+        self.assertLessEqual(len(partial["samples"]), 60)
+        self.assertEqual(sum(int(s["work"]) for s in partial["samples"]), int(partial["work"]))
+        html = self.fetch("/network?blocks=60")["body"]
+        self.assertIn(b'href="/network" aria-current="page"', html)
+        self.assertIn(b'Network hashrate', html)
+        self.assertIn(b'Average mining difficulty', html)
+        self.assertIn(b'View chart data', html)
+        for query in ("blocks=61", "blocks=60&blocks=360"):
+            self.assertEqual(self.fetch("/api/network?" + query)["status"], 400)
+        self.node.hashes.pop()
+        self.node.add(ident("other-tip"), stamp=GENESIS_TIME + 75 * 60)
+        self.index.step(self.db)
+        replacement = json.loads(self.fetch("/api/network?blocks=60")["body"])
+        self.assertEqual(replacement["hash"], ident("other-tip"))
+        self.assertNotEqual(replacement["hashrate"], values["hashrate"])
+
+    def test_network_at_genesis(self):
+        self.node.hashes = [GENESIS]
+        self.index.step(self.db)
+        values = json.loads(self.fetch("/api/network")["body"])
+        self.assertEqual((values["block_count"], values["work"], values["samples"]), (0, "0", []))
+        self.assertIsNone(values["hashrate"])
+        self.assertIsNone(values["mean_difficulty"])
+        self.assertEqual(int(values["next_difficulty"]), (1 << 160) // (network.INITIAL_TARGET + 1))
+        self.assertIn(b"first mined block", self.fetch("/network")["body"])
 
     def test_reorg_and_shorter_chain_remove_disconnected_transactions(self):
         self.node.hashes = [GENESIS]

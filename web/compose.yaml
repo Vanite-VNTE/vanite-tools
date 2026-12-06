@@ -1,6 +1,6 @@
 services:
   explorer:
-    image: ${EXPLORER_IMAGE:-vanite-explorer:local}
+    image: ${EXPLORER_WEB_IMAGE:-${EXPLORER_IMAGE:-vanite-explorer:local}}
     pull_policy: never
     restart: unless-stopped
     read_only: true

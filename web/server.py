@@ -12,7 +12,7 @@ from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from . import data, pages
+from . import data, network, pages
 from .chain import Index, Node, UpstreamError, connect
 from .faucet import ClaimError, Faucet, client_ip
 
@@ -58,6 +58,13 @@ class Explorer:
         if path == "/":
             overview = data.overview(db, meta)
             return 200, overview if api else pages.overview(overview), []
+        if path == "/network":
+            selected = query.get("blocks", [str(network.DEFAULT_WINDOW)])
+            if len(selected) != 1 or selected[0] not in {str(n) for n in network.WINDOWS}:
+                raise data.PageError(400, "Choose a window of 60, 360 or 1,440 blocks.")
+            values = network.statistics(db, meta["height"], int(selected[0]))
+            values["hash"] = meta["hash"]
+            return 200, values if api else pages.network_page(values, meta), []
         if path == "/search":
             value = query.get("q", [""])[0]
             if len(value) > 80:

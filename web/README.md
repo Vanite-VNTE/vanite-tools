@@ -27,6 +27,8 @@ For proxied traffic, set `VANITE_TRUSTED_PROXY` to the exact connecting proxy IP
 
 The default upstream is `http://node:9946`. Set `VANITE_RPC` if the node uses a different Docker service name. Point the tunnel's published application at `http://vanite-explorer:8080`. Both endpoints use private Docker networking. Port 8080 serves the explorer and port 9946 belongs to the node.
 
+Set `EXPLORER_WEB_IMAGE` to update the web service independently of the faucet worker.
+
 ## Testnet faucet
 
 Open **Faucet** in the explorer to request 100 test VNTE for a receiving address. A successful payout starts a rolling 24-hour cooldown for that IP. Visitors sharing a public IP share its allowance. The claim receipt tracks the transfer through inclusion and two further blocks. Unfunded and failed requests leave the allowance available.
@@ -37,9 +39,12 @@ The web process keeps keyed IP hashes in the claims database. Completed claims r
 
 ## Public reads
 
+The **Network** tab shows the next block's difficulty and averages over the latest 60, 360 or 1,440 mined blocks. The default is 360. It derives each block's ASERT target from the indexed parent timestamp and height using the selected chain's genesis schedule. Difficulty is the node's integer block work, `floor(2^160 / (target + 1))`. Estimated network hashrate divides the sum of that work by the actual elapsed block time. Charts group consecutive blocks and recompute each group's rate from its work and time. Values use decimal hash units with two decimal places. Genesis contributes a starting time.
+
 | Path | Result |
 | --- | --- |
 | `/api/status` | Indexed height, node height, genesis, peers, last contact, and issuance |
+| `/api/network?blocks=360` | Indexed tip hash, observed block count, elapsed seconds, estimated hashes per second, next and mean difficulty, and chart samples. Exact total work and next difficulty are decimal integer strings in hashes. |
 | `/api/blocks`, `/api/transactions`, `/api/bounties` | Canonical blocks, included transactions, or bounty openings, newest first |
 | `/api/block/{height-or-hash}` | Header roots, reward address, time, and included transactions |
 | `/api/tx/{hash}` | Transaction by SDK extrinsic hash or native Vanite transaction ID |
