@@ -37,11 +37,11 @@ The Compose stack starts a payout worker on the node network. It generates a fre
 
 The web process keeps keyed IP hashes in the claims database. Completed claims release their IP hash after 24 hours and receipts expire after seven days. For the public deployment, configure the exact tunnel IP in `VANITE_TRUSTED_PROXY`. Faucet forms require the forwarded address resolved by Waitress from that trusted connection. A standalone read-only explorer can omit `VANITE_FAUCET_DB`.
 
-## Public reads
+## Public endpoints
 
 ### Wallet JSON-RPC
 
-Wallets submit one JSON-RPC 2.0 request per HTTPS `POST /` to `https://rpc.vanite.org`. They can read the selected tip, account balances and activity, bounded bounty pages, inclusion status and fees. The gateway relays signed v3 transfers, bounty openings and finder claims. The wallet signs locally. The node validates each transaction and charges its usual network fee. `GET /readyz` reports the selected height, genesis and sync status. [Public RPC status](https://rpc.vanite.org/readyz)
+Wallets submit one JSON-RPC 2.0 request per HTTPS `POST /` to `https://rpc.vanite.org`. They can read the selected tip, account balances and activity, bounded bounty pages, inclusion status and fees. The gateway relays signed v3 transfers, bounty openings and finder claims. The wallet signs locally. The node validates each transaction and charges its usual network fee. `GET /readyz` reports the selected height, genesis and sync status. [Wallet RPC methods and example](https://github.com/Vanite-VNTE/vanite-docs/blob/main/TESTNET.md#public-wallet-rpc) · [Public RPC status](https://rpc.vanite.org/readyz)
 
 Deploy `wallet-rpc.compose.yaml` as a separate stack on the explorer host. Set `WALLET_RPC_IMAGE` to the verified image, `EXPLORER_INDEX_VOLUME` to the canonical index volume, `NODE_NETWORK` and `VANITE_RPC` to the internal validating node, and `TUNNEL_NETWORK` and `VANITE_TRUSTED_PROXY` to the connector network and its exact IP. The gateway mounts the index read-only. Publish the hostname through Cloudflare Tunnel to `http://vanite-wallet-rpc:8080`. The gateway bounds individual requests, per-client traffic, bounty page sizes and upstream node calls.
 

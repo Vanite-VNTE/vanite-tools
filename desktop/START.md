@@ -17,7 +17,7 @@ In **Miner**, choose **Pool (TLS)** to join the 0% fee public pool over an encry
 
 You can also launch Desktop directly into mining with `vanite-desktop --start-mining --mode tls --backend gpu --device 0`. A normal launch waits for you to press **Start mining**.
 
-Choose **Pool + search (TLS)** to earn pool shares while searching on `stratum+tls://pool.vanite.org:3444`. Enable **Search for a vanity address** and enter your prefix or suffix, or load a friend’s public request. The owner recovers a matched address with the saved receipt. To select a bounty, open **Bounties** and choose an open listing. The finder claims with their own wallet. Pool shares count toward the same PPLNS payout as ordinary mining.
+Choose **Pool + search (TLS)** to earn pool shares while searching on `stratum+tls://pool.vanite.org:3444`. Enable **Search for a vanity address** and enter your prefix or suffix, or load a friend’s public request. The owner recovers a matched address with the saved receipt. For a bounty, open **Bounties**, choose an open listing and click **Search selected**. Once a match is saved, choose **Claim match** from the same wallet. Pool shares count toward the same PPLNS payout as ordinary mining. A successful claim pays the finder wallet separately.
 
 Solo mode also supports these searches. In **Bounties**, you can browse, post, search, claim and recover keys
 for paid listings. Each posting creates a fresh buyer key. Recovering a bounty

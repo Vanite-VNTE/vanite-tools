@@ -64,7 +64,7 @@ With `--gui`, explicit mode, pool and worker settings override saved settings. U
 ### Search for a friend
 
 1. **Owner.** Run `vanite-wallet create-request my-request --prefix cafe` offline. Send the finder only `my-request/public-request.json` with its approved pattern. Keep the original folder private. It holds your recovery key.
-2. **Finder.** Run `vanite-miner --prefix cafe --public-request public-request.json`, substituting the owner's prefix and file. The miner keeps searching for blocks with your usual reward address. When it reports a match, send the owner the `receipt-….json` file at the path printed in the `vanity_match` event. Ctrl+C stops the miner.
+2. **Finder.** Run `vanite-miner --mode search --prefix cafe --public-request public-request.json`, substituting the owner's prefix and file. This earns pool shares at your payout address. To earn solo block rewards through your node, use `--mode solo` in the same command. When the miner reports a match, send the owner the `receipt-….json` file at the path printed in the `vanity_match` event. Ctrl+C stops the miner.
 3. **Owner.** Run `vanite-wallet recover-receipt my-request receipt-….json` with the actual receipt filename. Your wallet verifies the address and saves its private key inside your original folder. Creation and recovery work offline. This direct search has no bounty or fee.
 
 In the desktop miner, **My requests → Create public request…** creates the owner's folder. The finder uses **Choose file…**, enters the prefix, and starts mining. Under **Vanity matches**, **Copy receipt path** identifies the file to send back. The owner uses **My requests → Recover returned receipt…** to recover the key. Clear the friend request field to search for your own address again.
@@ -83,7 +83,9 @@ vanite-wallet recover 0x<opening-id>
 vanite-wallet resume
 ~~~
 
-Amounts are in VNTE with eight decimal places. A signed SDK transaction pays a weight and length fee. The wallet approves at most one VNTE per transaction. An opening locks at least one VNTE for 6–1,440 blocks. Reference finders allow three opening confirmations and three blocks of inclusion margin. The standard wallet recommends at least seven blocks. The `post --allow-short-lifetime` option accepts a six-block listing. A single signed claim pays the finder and records the buyer's offset. The scalar becomes public when broadcast. Payment follows the selected PoW chain.
+Amounts are in VNTE with eight decimal places. A signed SDK transaction pays a weight and length fee. The wallet approves at most one VNTE per transaction. An opening locks at least one VNTE for 6–1,440 blocks. Reference finders allow three opening confirmations and three blocks of inclusion margin. The standard wallet recommends at least seven blocks. The `post --allow-short-lifetime` option accepts a six-block listing.
+
+The wallet signs a claim on your machine. The configured wallet RPC receives the signed claim, including the match offset, when it quotes the fee. Use your own synced node as the wallet RPC to obtain that quote locally. Network peers can read the offset after broadcast, and the finder gets paid when the claim succeeds on the selected chain. [Public wallet RPC and node settings](https://github.com/Vanite-VNTE/vanite-docs/blob/main/TESTNET.md#public-wallet-rpc)
 
 The runtime automatically refunds due bounties in bounded batches. With your own node, `vanite-wallet --wallet-rpc http://127.0.0.1:9946 refund ID` can settle a due record immediately upon inclusion. `recover ID` uses the buyer's journal and archive state to recover an address after pruning. `show ID --at BLOCK_HASH` reads an archived record.
 
