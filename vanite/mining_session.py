@@ -14,7 +14,8 @@ from .sdk_mining import SdkMiningNode
 
 
 def connection_arguments(parser):
-    parser.add_argument("--mode", choices=("solo", "tcp", "tls"), help="solo node RPC or pooled Stratum mining")
+    parser.add_argument("--mode", choices=("solo", "tcp", "tls", "search"),
+                        help="solo node RPC, ordinary TCP/TLS pool, or TLS pool with miner-selected searches")
     parser.add_argument("--pool", help="Stratum URL, defaults to the public pool for the selected transport")
     parser.add_argument("--rig", help="optional pool worker label")
     parser.add_argument("--backend", choices=("cpu", "gpu"))
@@ -57,8 +58,8 @@ class Options:
                 self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request, self.match_kind,
                 self.mode, self.pool, self.rig)):
             raise ValueError("Invalid miner settings")
-        if self.mode not in ("solo", "tcp", "tls"):
-            raise ValueError("Choose solo, TCP or TLS mining.")
+        if self.mode not in ("solo", *stratum.ENDPOINTS):
+            raise ValueError("Choose Solo, Pool (TCP), Pool (TLS), or Pool + search (TLS).")
         pool = self.pool.strip()
         if self.mode != "solo":
             pool = stratum.endpoint(pool or stratum.ENDPOINTS[self.mode], self.mode)
@@ -69,7 +70,7 @@ class Options:
             raise ValueError("Use 1–32 letters, digits, underscores or hyphens for the rig name.")
         if self.match_kind not in ("prefix", "suffix"):
             raise ValueError("Choose prefix or suffix for the vanity search.")
-        search = self.mode == "solo" and self.personal_search
+        search = self.mode in ("solo", "search") and self.personal_search
         prefix = self.prefix.strip().lower().removeprefix("0x")
         if search and not prefix:
             raise ValueError("Enter a vanity pattern or clear the search option.")
@@ -122,8 +123,8 @@ def run_session(network, directory, options, stop, report, search_target=None):
     url = options.node or network.default_rpc
     if options.mode == "solo":
         SdkMiningNode(url, network.chain_id).ready()
-    elif search_target and search_target.get():
-        raise ValueError("Bounty searches require Solo mode.")
+    elif options.mode != "search" and search_target and search_target.get():
+        raise ValueError("Bounty searches require Solo or Pool + search (TLS).")
     if stop.is_set():
         return
     cfg = settings.mining_config(network, directory, url, options.backend,
@@ -142,7 +143,7 @@ def run_session(network, directory, options, stop, report, search_target=None):
             cfg["batch_count"] = initial["batch_count"]
         if stop.is_set():
             return
-    if options.mode != "solo":
+    if options.mode in ("tcp", "tls"):
         return stratum.run(cfg, options.pool, options.rig, stop, report)
     if options.personal_search:
         chain = directory / network.chain_id.hex()
@@ -163,6 +164,10 @@ def run_session(network, directory, options, stop, report, search_target=None):
         cfg.update(spool_dir=cfg["output_dir"], output_dir=str(receipts),
                    vanity={"mode": "local", "patterns": [options.mask],
                            "public_request": request})
+    market = BountyMarket(network, url, directory) if search_target else None
+    if options.mode == "search":
+        return stratum.run(cfg, options.pool, options.rig, stop, report, custom=True,
+                           search_target=search_target, bounty_market=market)
     report({"event": "connected", "node": url, "recipient": cfg["recipient"]})
     return mining.run(cfg, stop_event=stop, logger=report, search_target=search_target,
-                      bounty_market=BountyMarket(network, url, directory) if search_target else None)
+                      bounty_market=market)

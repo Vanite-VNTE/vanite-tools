@@ -11,7 +11,7 @@ Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c2
   or an older v2 wallet, and makes password-encrypted backups. Restore into a
   new folder and compare its receiving address. Keep your working wallet and
   any separately created friend-request folders private.
-- **Miner** supports solo and pooled mining on CPU and OpenCL GPU. Choose **Pool (TLS)** for an encrypted connection to the public pool, **Pool (TCP)** for plain TCP or **Solo** to mine through a node. Set the reward address or use the active wallet. In Solo mode you can also search for a personal or friend's prefix or
+- **Miner** supports solo and pooled mining on CPU and OpenCL GPU. Choose **Pool + search (TLS)** to earn shares while searching, **Pool (TLS)** or **Pool (TCP)** for ordinary pool mining, or **Solo** to mine through a node. Set the reward address or use the active wallet. In solo or pool search mode you can search for a personal or friend's prefix or
   suffix. Use **My requests** to create a public request and
   recover a returned receipt.
 - **Bounties** lets you browse, post, search and claim. It hides paid and
@@ -45,6 +45,9 @@ vanite-miner --gui
 vanite-miner --mode solo --backend cpu
 vanite-miner --mode tls --backend gpu --device 0 --rig rig1
 vanite-miner --mode tcp --backend cpu
+vanite-miner --mode search --backend gpu --device 0 --prefix cafe
+vanite-miner --mode search --suffix bead --public-request public-request.json
+vanite-miner --mode search --bounty 0x<opening-id>
 vanite-miner --backend gpu --device 0 --bounty 0x<opening-id>
 ~~~
 
@@ -52,7 +55,9 @@ Block-only mining needs no address pattern. The GPU checks both predicates when 
 
 Pool mode defaults to `stratum+tls://pool.vanite.org:3443` or `stratum+tcp://pool.vanite.org:3333`. Set `--pool URL` to use another `vanite/1` endpoint. The scheme selects the transport. TLS verifies the hostname and certificate. The miner submits shares under the public receiving address from `--recipient` or the local wallet, with an optional rig label. Accepted and rejected shares appear in the miner. Enter your receiving address on the dashboard to see pool credit and payouts. [Pool dashboard](https://pool.vanite.org/) · [Pool guide](https://github.com/Vanite-VNTE/vanite-docs/blob/main/POOL.md)
 
-With `--gui`, explicit mode, pool and worker settings override saved settings. Use `--prefix HEX` for a personal search or `--bounty ID` to select an open bounty on the chosen solo node. Review the settings and press **Start mining**.
+Custom jobs use `--mode search` and default to `stratum+tls://pool.vanite.org:3444` with the `vanite/search/1` profile. Your miner chooses the search and verifies the blinded public base and work tag on every job. The prefix or suffix, wallet keys and recovery offsets stay on your computer. The pool credits shares to your pool payout address under PPLNS. A successful bounty claim pays the finder wallet. Bounty selection needs a synced node for listings and claiming uses your local validating node. Personal and friend searches can run with only the pool connection.
+
+With `--gui`, explicit mode, pool and worker settings override saved settings. Use `--prefix HEX` or `--suffix HEX` for a personal search, or `--bounty ID` for an open listing. Review the settings and press **Start mining**.
 
 ### Search for a friend
 

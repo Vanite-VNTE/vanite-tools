@@ -12,7 +12,8 @@ from urllib.parse import urlsplit
 from . import mining, protocol, transport
 
 
-ENDPOINTS = {"tcp": "stratum+tcp://pool.vanite.org:3333", "tls": "stratum+tls://pool.vanite.org:3443"}
+ENDPOINTS = {"tcp": "stratum+tcp://pool.vanite.org:3333", "tls": "stratum+tls://pool.vanite.org:3443",
+             "search": "stratum+tls://pool.vanite.org:3444"}
 
 
 def endpoint(value, mode=None):
@@ -24,7 +25,9 @@ def endpoint(value, mode=None):
             or uri.username is not None or uri.password is not None or uri.path not in ("", "/")
             or uri.query or uri.fragment):
         raise ValueError("Enter stratum+tcp://host:port or stratum+tls://host:port.")
-    if mode and uri.scheme != "stratum+" + mode:
+    if mode == "search" and uri.scheme != "stratum+tls":
+        raise ValueError("Custom pool jobs require a stratum+tls:// endpoint.")
+    if mode and mode != "search" and uri.scheme != "stratum+" + mode:
         raise ValueError("The pool URL must use the selected transport.")
     return f"{uri.scheme}://{uri.netloc.lower()}"
 
@@ -62,7 +65,7 @@ class Stopped(Exception):
 
 
 class Session:
-    def __init__(self, sock, chain, stop):
+    def __init__(self, sock, chain, stop, fields=None):
         self.sock, self.chain, self.stop = sock, chain, stop
         self.pending = bytearray()
         self.sequence = 0
@@ -70,6 +73,7 @@ class Session:
         self.job = None
         self.valid_jobs = []
         self.last_job = time.monotonic()
+        self.fields = fields
 
     def message(self, deadline=None):
         while True:
@@ -111,6 +115,8 @@ class Session:
             self.difficulty = params[0]
         elif msg.get("method") == "mining.notify":
             job = Job.parse(params, self.chain, self.difficulty)
+            if self.fields is not None and (job.puzzle.base.hex(), job.puzzle.extra_nonce.hex()) != self.fields:
+                raise ValueError("Pool job does not contain the selected search base and work tag.")
             if params[3]:
                 self.valid_jobs.clear()
             if job.ident not in self.valid_jobs:
@@ -131,19 +137,34 @@ class Session:
                 raise ValueError("Unexpected Stratum response ID")
 
     def login(self, name):
-        reply = self.request("mining.subscribe", ["vanite/1"])
+        profile = ["vanite/1"] if self.fields is None else ["vanite/search/1", *self.fields]
+        reply = self.request("mining.subscribe", profile)
+        if reply.get("error") and "Pool busy" in str(reply["error"]):
+            raise ConnectionError("Pool busy, retry")
         result = reply.get("result")
         if (reply.get("error") or not isinstance(result, list) or len(result) != 3
                 or not isinstance(result[1], str) or not re.fullmatch("[0-9a-f]{6}", result[1])
                 or type(result[2]) is not int or result[2] != 5):
-            raise ValueError("Pool did not assign a vanite/1 counter range")
+            raise ValueError(f"Pool did not accept the {profile[0]} subscription. Check the selected port.")
         self.start = int(result[1], 16) << 40
         reply = self.request("mining.authorize", [name, "x"])
         if reply.get("error") or reply.get("result") is not True:
             raise ValueError("Pool rejected the payout address or worker name")
-        deadline = time.monotonic() + 15
+        self.wait_for_job()
+
+    def wait_for_job(self):
+        deadline = time.monotonic() + 30
         while self.job is None:
             self.notify(self.message(deadline))
+
+    def select_search(self, fields):
+        reply = self.request("mining.set_search", list(fields))
+        if reply.get("result") is not True or reply.get("error"):
+            raise ValueError("Pool declined the miner's selected search.")
+        self.fields = fields
+        self.valid_jobs.clear()
+        self.job = None
+        self.wait_for_job()
 
     def poll(self):
         for _ in range(32):
@@ -156,8 +177,8 @@ class Session:
 
 
 @contextmanager
-def connect(url, chain, stop, name):
-    uri = urlsplit(endpoint(url))
+def connect(url, chain, stop, name, fields=None):
+    uri = urlsplit(endpoint(url, "search" if fields is not None else None))
     with socket.create_connection((uri.hostname, uri.port), timeout=6) as raw:
         if uri.scheme == "stratum+tls":
             context = ssl.create_default_context()
@@ -167,7 +188,7 @@ def connect(url, chain, stop, name):
             sock = raw
         with sock:
             sock.settimeout(1)
-            session = Session(sock, chain, stop)
+            session = Session(sock, chain, stop, fields)
             session.login(name)
             yield session
 
@@ -194,7 +215,7 @@ def submit(session, name, job, counter, report, stats):
         return
 
 
-def mine(session, name, cfg, stats, report):
+def mine(session, name, cfg, stats, report, search=None):
     cursors = {}
     count = cfg.get("batch_count", 256)
     gpu = cfg.get("backend") == "gpu"
@@ -203,9 +224,17 @@ def mine(session, name, cfg, stats, report):
     lanes = 0
     with ExitStack() as workers:
         while not session.stop.is_set():
+            if search:
+                search.refresh()
+                if search.fields != session.fields:
+                    session.select_search(search.fields)
             session.poll()
             job = session.job
             batch_limit = min(cfg.get("max_batch_count", 1 << 24), 8 * 16 ** job.zeros)
+            patterns = ["0" * job.zeros or "?"]
+            if search and search.mask:
+                patterns.append(search.mask)
+                batch_limit = min(batch_limit, 8 * 16 ** (len(search.mask) - search.mask.count("?")))
             wanted_lanes = min(device_lanes, batch_limit)
             if lanes != wanted_lanes:
                 # Easy shares may need a narrower GPU row to fit the witness buffer.
@@ -224,7 +253,6 @@ def mine(session, name, cfg, stats, report):
             if count >= lanes:
                 # A partial row discards the GPU's saved curve state between batches.
                 count -= count % lanes
-            patterns = ["0" * job.zeros or "?"]
             began = time.monotonic()
             while True:
                 try:
@@ -239,12 +267,19 @@ def mine(session, name, cfg, stats, report):
                 if session.stop.is_set():
                     raise Stopped()
                 count = max(1, count // 2)
-            mining.validate_batch(job, start, count, patterns, batch)
+            offsets = mining._verified_offsets(job, start, count, patterns, batch, search.stream if search else None)
+            for witness, offset in zip(batch["witnesses"], offsets, strict=True):
+                if witness["mask"] == 1 and offset:
+                    search.deliver(job, witness, offset)
+                    stats["vanity_deliveries"] += 1
+                    break
             elapsed = max(.001, time.monotonic() - began)
             cursors[job.ident] = start + count
             stats["candidates"] += batch["finite"]
             stats["batches"] += 1
-            hits = ([batch["block"]] if batch["block"] else []) + batch["witnesses"]
+            hits = [hit for hit in batch["witnesses"] if hit["mask"] == 0]
+            if batch["block"]:
+                hits.insert(0, batch["block"])
             session.poll()
             for counter in dict.fromkeys(hit["counter"] for hit in hits):
                 submit(session, name, job, counter, report, stats)
@@ -252,20 +287,30 @@ def mine(session, name, cfg, stats, report):
             report({"event": "mining_batch", **stats})
 
 
-def run(cfg, url, rig, stop, report):
+def run(cfg, url, rig, stop, report, *, custom=False, search_target=None, bounty_market=None):
     name = "0x" + cfg["recipient"] + ("." + rig if rig else "")
     output = Path(cfg["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
     stats = dict(batches=0, candidates=0, shares_accepted=0, shares_rejected=0, blocks_accepted=0, vanity_deliveries=0)
     delay = 1
-    with mining.output_lock(output):
+    with ExitStack() as locks:
+        locks.enter_context(mining.output_lock(output))
+        spool = Path(cfg.get("spool_dir", output))
+        if spool.resolve() != output.resolve():
+            spool.mkdir(parents=True, exist_ok=True)
+            locks.enter_context(mining.output_lock(spool))
+        from .pool_search import PoolSearch
+        search = PoolSearch(cfg, search_target, bounty_market, report) if custom else None
         while not stop.is_set():
             try:
-                with connect(url, bytes.fromhex(cfg["public_chain_id"]), stop, name) as session:
+                if search:
+                    search.refresh()
+                with connect(url, bytes.fromhex(cfg["public_chain_id"]), stop, name,
+                             search.fields if search else None) as session:
                     report({"event": "connected", "node": url, "recipient": cfg["recipient"], "worker": name})
                     before = stats["batches"]
                     try:
-                        mine(session, name, cfg, stats, report)
+                        mine(session, name, cfg, stats, report, search)
                     finally:
                         if stats["batches"] > before:
                             delay = 1

@@ -129,25 +129,25 @@ def miner():
         overrides = connection_overrides(args)
         mode = overrides.get("mode")
         if mode in ("tcp", "tls") and (args.bounty or pattern is not None or args.public_request):
-            parser.error("Personal and bounty searches require --mode solo.")
+            parser.error("Personal and bounty searches require --mode solo or --mode search (TLS).")
         if args.gui:
             from .miner_gui import launch
             if args.bounty:
-                overrides["mode"] = "solo"
+                overrides["mode"] = mode or "solo"
             if pattern is not None:
-                overrides.update(prefix=pattern, match_kind=kind, mode="solo")
+                overrides.update(prefix=pattern, match_kind=kind, mode=mode or "solo")
             if pattern is not None or args.bounty is not None:
                 overrides["personal_search"] = bool(pattern)
                 overrides["public_request"] = ""
             if args.public_request:
-                overrides.update(public_request=args.public_request, personal_search=True, mode="solo")
+                overrides.update(public_request=args.public_request, personal_search=True, mode=mode or "solo")
             return launch(None, args.directory, args.rpc, overrides=overrides, bounty_id=args.bounty)
         url = args.rpc or V3_NETWORK.default_rpc
         target = SearchTarget()
         if args.bounty is not None:
             target.select(BountyMarket(V3_NETWORK, url, args.directory).searchable_listing(args.bounty))
         if args.rig and not mode:
-            parser.error("--rig needs --mode tcp, --mode tls or --pool.")
+            parser.error("--rig needs a pool mode or --pool.")
         options = Options(pattern or "", url, args.backend or "cpu", args.device or "0",
                           args.recipient or "", bool(pattern), args.public_request or "", kind,
                           mode or "solo", overrides.get("pool", ""), args.rig or "")

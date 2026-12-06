@@ -283,12 +283,16 @@ def validate_batch(template, start, count, patterns, batch):
     return batch
 
 
+def receipt_path(output, buyer):
+    name = sha256(bytes.fromhex(buyer["public_key"])).hexdigest()
+    return output / f"receipt-{name}.json"
+
+
 def _save_receipt(output, buyer, template, mask, witness, offset):
     receipt = {"disposable": True, "buyer_point": buyer["public_key"], "preheader": template.preheader.hex(),
                "counter": witness["counter"], "offset": f"{offset:064x}", "address": witness["address"].lower(),
                "pattern": mask}
-    name = sha256(bytes.fromhex(buyer["public_key"])).hexdigest()
-    path = output / f"receipt-{name}.json"
+    path = receipt_path(output, buyer)
     # The output directory is leased by this miner. Restarts retain the original delivery.
     if not path.exists():
         _atomic_json(path, receipt)

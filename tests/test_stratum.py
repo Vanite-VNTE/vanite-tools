@@ -48,6 +48,23 @@ class StratumTests(unittest.TestCase):
                 if expected == "tls":
                     self.assertEqual((options.pool, options.rig), ("stratum+tls://custom.test:9443", "r1"))
 
+    def test_search_requires_tls_and_binds_every_job(self):
+        with self.assertRaisesRegex(ValueError, "TLS|tls"):
+            Options(mode="search", pool=stratum.ENDPOINTS["tcp"]).checked()
+        with patch.object(sys, "argv", ["vanite-miner", "--mode", "search", "--suffix", "bee"]), \
+                patch("vanite.mining_session.run_session") as run:
+            cli.miner()
+            opts = run.call_args.args[2].checked()
+            self.assertEqual((opts.pool, opts.mask), ("stratum+tls://pool.vanite.org:3444", "bee".rjust(40, "?")))
+        params = job(PUBLIC_V3.chain_id)
+        base = protocol.encode(protocol.G).hex()
+        session = stratum.Session(None, PUBLIC_V3.chain_id, threading.Event(), (base, "00" * 16))
+        session.notify({"method": "mining.notify", "params": params})
+        for fields in ((base, "01" * 16), ("03" + base[2:], "00" * 16)):
+            session.fields = fields
+            with self.assertRaisesRegex(ValueError, "selected search"):
+                session.notify({"method": "mining.notify", "params": params})
+
     def test_job_validation(self):
         params = job(PUBLIC_V3.chain_id)
         parsed = stratum.Job.parse(params, PUBLIC_V3.chain_id, 16)
