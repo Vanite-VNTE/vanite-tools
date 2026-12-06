@@ -135,9 +135,6 @@ def run_session(network, directory, options, stop, report, search_target=None):
             raise ValueError("GPU index is outside the OpenCL device list. Choose an available index or CPU.")
         bounty = search_target.get() if search_target else None
         cfg.update(gpu_work_sizes(selected, options.mask if options.mode == "solo" and options.personal_search else ""))
-        if options.mode != "solo":
-            # Keep the initial OpenCL dispatch responsive to Stratum job changes.
-            cfg["lanes"] = min(cfg["lanes"], 1 << 18)
         if bounty:
             initial = gpu_work_sizes(selected, bounty.mask)
             # Keep enough lanes for the configured mining mode when the bounty finishes.

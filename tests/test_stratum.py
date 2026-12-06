@@ -4,12 +4,13 @@ import socket
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vanite import cli, protocol, stratum, transport
 from vanite.miner_gui import initial_options, save_options
-from vanite.mining_session import Options
+from vanite.mining_session import Options, run_session
 from vanite.sdk_mining import LOCAL_V3, PUBLIC_V3
 
 
@@ -59,6 +60,49 @@ class StratumTests(unittest.TestCase):
             stratum.Job.parse(params, LOCAL_V3.chain_id, 16)
         with self.assertRaises(ValueError):
             stratum.Job.parse(params, PUBLIC_V3.chain_id, 256)
+
+    def test_both_pool_transports_use_device_sized_gpu_rows(self):
+        device = dict(index=0, global_memory=8 << 30, max_allocation=2 << 30)
+        for mode in ("tcp", "tls"):
+            with self.subTest(mode=mode), patch("vanite.settings.mining_config", return_value={"worker": "worker"}), \
+                    patch("vanite.mining_session.opencl_devices", return_value=[device]), patch.object(stratum, "run") as run:
+                run_session(PUBLIC_V3, Path("."), Options(mode=mode), threading.Event(), lambda _: None)
+                self.assertEqual(run.call_args.args[0]["lanes"], 1 << 22)
+
+    def test_aligned_gpu_batches_preserve_the_cursor_across_difficulty_changes(self):
+        params = job(PUBLIC_V3.chain_id)
+        hard = stratum.Job.parse([*params[:2], "0" * 8 + "f" * 32, True], PUBLIC_V3.chain_id, 16 ** 8)
+        easy = stratum.Job.parse(job(PUBLIC_V3.chain_id, 2), PUBLIC_V3.chain_id, 16)
+        start = 7 << 40
+        session = SimpleNamespace(job=hard, valid_jobs=[hard.ident, easy.ident], start=start,
+                                  stop=threading.Event(), poll=lambda: None)
+        cfg = dict(backend="gpu", lanes=1024, batch_count=1024, output_dir=".")
+        assignments, workers = [], []
+        def open_worker(config, output):
+            width = config["lanes"]
+            def batch(job, offset, count, patterns):
+                assignments.append((job, offset, count, width))
+                return dict(start=offset, count=count, finite=count, invalid=0, network_hits=0,
+                            block=None, record_overflow=0, mask_hits=[0], witnesses=[])
+            worker = Mock(metadata={"max_batch": 4096}, batch=batch)
+            workers.append(worker)
+            return worker
+        def report(event):
+            if event["event"] == "mining_batch":
+                if event["batches"] == 4:
+                    session.stop.set()
+                else:
+                    session.job = (hard, easy, hard)[event["batches"] - 1]
+        stats = dict(batches=0, candidates=0)
+        with patch.object(stratum.mining, "Worker", open_worker), \
+                patch.object(stratum.time, "monotonic", side_effect=[0, .2, 1, 1.18, 2, 2.01, 3, 3.02]):
+            stratum.mine(session, "miner", cfg, stats, report)
+        self.assertEqual(assignments, [(hard, start, 1024, 1024), (hard, start + 1024, 1024, 1024),
+                                       (easy, start, 128, 128), (hard, start + 2048, 1024, 1024)])
+        self.assertEqual(stats["candidates"], 3200)
+        self.assertEqual(len(workers), 3)
+        for worker in workers:
+            worker.close.assert_called_once()
 
     def test_interleaved_job_and_share_ack_use_assigned_counter(self):
         name = "0x" + "ab" * 20 + ".rig-1"

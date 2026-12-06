@@ -1,5 +1,5 @@
 """Vanite/1 pool sessions for the reference CPU and OpenCL worker."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -194,45 +194,62 @@ def submit(session, name, job, counter, report, stats):
         return
 
 
-def mine(session, worker, name, cfg, stats, report):
+def mine(session, name, cfg, stats, report):
     cursors = {}
-    count = min(cfg.get("batch_count", 256), 1 << 20)
-    while not session.stop.is_set():
-        session.poll()
-        job = session.job
-        cursors = {ident: value for ident, value in cursors.items() if ident in session.valid_jobs}
-        start = cursors.get(job.ident, session.start)
-        remaining = session.start + (1 << 40) - start
-        if remaining == 0:
-            raise ConnectionError("Requesting a fresh pool counter range")
-        limit = min(worker.metadata["max_batch"], 8 * 16 ** job.zeros, remaining)
-        count = min(count, limit)
-        patterns = ["0" * job.zeros or "?"]
-        began = time.monotonic()
-        while True:
-            try:
-                batch = worker.batch(job, start, count, patterns)
-                if not batch.get("record_overflow"):
-                    break
-            except RuntimeError as exc:
-                if "capture overflow" not in str(exc):
-                    raise
-            if count == 1:
-                raise ValueError("Worker overflowed a single counter")
-            if session.stop.is_set():
-                raise Stopped()
-            count = max(1, count // 2)
-        mining.validate_batch(job, start, count, patterns, batch)
-        elapsed = max(.001, time.monotonic() - began)
-        cursors[job.ident] = start + count
-        stats["candidates"] += batch["finite"]
-        stats["batches"] += 1
-        hits = ([batch["block"]] if batch["block"] else []) + batch["witnesses"]
-        session.poll()
-        for counter in dict.fromkeys(hit["counter"] for hit in hits):
-            submit(session, name, job, counter, report, stats)
-        count = max(1, min(count * 2, int(count * .3 / elapsed), worker.metadata["max_batch"]))
-        report({"event": "mining_batch", **stats})
+    count = cfg.get("batch_count", 256)
+    gpu = cfg.get("backend") == "gpu"
+    device_lanes = cfg.get("lanes", 4096) if gpu else 1
+    worker = None
+    lanes = 0
+    with ExitStack() as workers:
+        while not session.stop.is_set():
+            session.poll()
+            job = session.job
+            batch_limit = min(cfg.get("max_batch_count", 1 << 24), 8 * 16 ** job.zeros)
+            wanted_lanes = min(device_lanes, batch_limit)
+            if lanes != wanted_lanes:
+                # Easy shares may need a narrower GPU row to fit the witness buffer.
+                workers.close()
+                lanes = wanted_lanes
+                worker = mining.Worker(dict(cfg, lanes=lanes) if gpu else cfg, Path(cfg["output_dir"]))
+                workers.callback(worker.close)
+                report({"event": "worker_ready", "metadata": worker.metadata})
+
+            cursors = {ident: value for ident, value in cursors.items() if ident in session.valid_jobs}
+            start = cursors.get(job.ident, session.start)
+            remaining = session.start + (1 << 40) - start
+            if remaining == 0:
+                raise ConnectionError("Requesting a fresh pool counter range")
+            count = min(max(lanes, count), batch_limit, worker.metadata["max_batch"], remaining)
+            if count >= lanes:
+                # A partial row discards the GPU's saved curve state between batches.
+                count -= count % lanes
+            patterns = ["0" * job.zeros or "?"]
+            began = time.monotonic()
+            while True:
+                try:
+                    batch = worker.batch(job, start, count, patterns)
+                    if not batch.get("record_overflow"):
+                        break
+                except RuntimeError as exc:
+                    if "capture overflow" not in str(exc):
+                        raise
+                if count == 1:
+                    raise ValueError("Worker overflowed a single counter")
+                if session.stop.is_set():
+                    raise Stopped()
+                count = max(1, count // 2)
+            mining.validate_batch(job, start, count, patterns, batch)
+            elapsed = max(.001, time.monotonic() - began)
+            cursors[job.ident] = start + count
+            stats["candidates"] += batch["finite"]
+            stats["batches"] += 1
+            hits = ([batch["block"]] if batch["block"] else []) + batch["witnesses"]
+            session.poll()
+            for counter in dict.fromkeys(hit["counter"] for hit in hits):
+                submit(session, name, job, counter, report, stats)
+            count = max(1, min(count * 2, int(count * .3 / elapsed), worker.metadata["max_batch"]))
+            report({"event": "mining_batch", **stats})
 
 
 def run(cfg, url, rig, stop, report):
@@ -246,17 +263,12 @@ def run(cfg, url, rig, stop, report):
             try:
                 with connect(url, bytes.fromhex(cfg["public_chain_id"]), stop, name) as session:
                     report({"event": "connected", "node": url, "recipient": cfg["recipient"], "worker": name})
-                    worker = mining.Worker(cfg, output)
+                    before = stats["batches"]
                     try:
-                        report({"event": "worker_ready", "metadata": worker.metadata})
-                        before = stats["batches"]
-                        try:
-                            mine(session, worker, name, cfg, stats, report)
-                        finally:
-                            if stats["batches"] > before:
-                                delay = 1
+                        mine(session, name, cfg, stats, report)
                     finally:
-                        worker.close()
+                        if stats["batches"] > before:
+                            delay = 1
             except Stopped:
                 break
             except ssl.SSLCertVerificationError as exc:
