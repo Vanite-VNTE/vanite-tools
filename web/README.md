@@ -47,17 +47,20 @@ Deploy `wallet-rpc.compose.yaml` as a separate stack on the explorer host. Set `
 
 ### Explorer HTTP API
 
+The [Bounties page](https://explorer.vanite.org/bounties) opens with **Open** selected. Choose **All statuses** for the full history. A successful finder claim is **Claimed**, including after the deadline. An unclaimed bounty becomes **Expired** at its opening height plus its term. The chain normally returns its funds during automatic cleanup. **Refunded** identifies an unclaimed bounty settled by an explicit successful refund transaction.
+
 The **Network** tab shows the next block's difficulty and averages over the latest 60, 360 or 1,440 mined blocks. The default is 360. It derives each block's ASERT target from the indexed parent timestamp and height using the selected chain's genesis schedule. Difficulty is the node's integer block work, `floor(2^160 / (target + 1))`. Estimated network hashrate divides the sum of that work by the actual elapsed block time. Charts group consecutive blocks and recompute each group's rate from its work and time. Values use decimal hash units with two decimal places. Genesis contributes a starting time.
 
 | Path | Result |
 | --- | --- |
 | `/api/status` | Indexed height, node height, genesis, peers, last contact, and issuance |
 | `/api/network?blocks=360` | Indexed tip hash, observed block count, elapsed seconds, estimated hashes per second, next and mean difficulty, and chart samples. Exact total work and next difficulty are decimal integer strings in hashes. |
-| `/api/blocks`, `/api/transactions`, `/api/bounties` | Canonical blocks, included transactions, or bounty openings, newest first |
+| `/api/blocks`, `/api/transactions` | Canonical blocks or included transactions, newest first |
+| `/api/bounties` | Bounty openings with a `status` at the indexed head, newest first. The API defaults to all statuses. The `status` parameter accepts `open`, `claimed`, `expired`, `refunded`, or `all`. Keep the filter when following a cursor. |
 | `/api/block/{height-or-hash}` | Header roots, reward address, time, and included transactions |
 | `/api/tx/{hash}` | Transaction by SDK extrinsic hash or native Vanite transaction ID |
 | `/api/address/{address}` | Spendable and held atoms, nonce, recent transfers or bounty actions, and blocks mined |
-| `/api/bounty/{opening-id}` | Current ledger status, reward, funder, lifetime bounds, and activity |
+| `/api/bounty/{opening-id}` | Ledger `status`, explorer `listing_status`, reward, funder, lifetime bounds, and activity |
 | `/api/search?q={value}` | Matching resource links, including both records when a bounty ID is also a transaction ID |
 
 Amounts in the API are decimal strings in atoms. One VNTE is 100,000,000 atoms. For lists, pass the returned `next` value as `?before=`; an empty cursor ends pagination. `/healthz` checks the web process. `/readyz` returns HTTP 200 when the node has a peer, is synced, and the index is within one block of the recently observed head. During a node outage, indexed data remains browsable and the overview shows the time of the last successful check.

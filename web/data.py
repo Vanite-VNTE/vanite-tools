@@ -5,6 +5,8 @@ import time
 
 from .chain import ADDRESS, HASH
 
+BOUNTY_FILTERS = ("open", "claimed", "expired", "refunded", "all")
+
 
 class PageError(Exception):
     def __init__(self, code, message):
@@ -48,12 +50,12 @@ def block_page(db, before=""):
 TX_COLUMNS = "t.*, b.stamp"
 
 
-def activity(db, before="", where="", args=(), size=20):
+def activity(db, before="", where="", args=(), size=20, *, source="txs"):
     conditions = [where] if where else []
     if before:
         conditions.append("(t.height,t.pos)<(?,?)")
         args += cursor(before, True)
-    sql = f"SELECT {TX_COLUMNS} FROM txs t JOIN blocks b ON b.height=t.height "
+    sql = f"SELECT {TX_COLUMNS} FROM {source} t JOIN blocks b ON b.height=t.height "
     if conditions:
         sql += "WHERE " + " AND ".join(conditions)
     result = rows(db, sql + " ORDER BY t.height DESC,t.pos DESC LIMIT ?", args + (size + 1,))
@@ -93,20 +95,20 @@ def lookup(db, node, kind, value, meta):
             raise PageError(404, "This transaction was not found in the indexed chain.")
         return found[0]
     bounty = node.state("vanity_bounty", value, meta["hash"])
-    if bounty is None:
-        opened = db.execute("SELECT height,lifetime FROM txs WHERE bounty=? AND kind='Open bounty' LIMIT 1", (value,)).fetchone()
-        if opened:
-            refund = opened["height"] + opened["lifetime"]
-            if meta["height"] >= refund:
-                anchor = db.execute("SELECT hash FROM blocks WHERE height=?", (refund-1,)).fetchone()
-                if anchor:
-                    bounty = node.state("vanity_bounty", value, anchor["hash"])
+    opened = db.execute("SELECT height+lifetime AS refund, status FROM bounty_openings WHERE bounty=?",
+                        (value,)).fetchone()
+    if bounty is None and opened and meta["height"] >= opened["refund"]:
+        anchor = db.execute("SELECT hash FROM blocks WHERE height=?", (opened["refund"] - 1,)).fetchone()
+        if anchor:
+            bounty = node.state("vanity_bounty", value, anchor["hash"])
     if bounty is None:
         raise PageError(404, "This bounty does not exist at the indexed block.")
     if bounty["state"]["status"] == "open" and meta["height"] >= bounty["refund"]:
         bounty = {**bounty, "state": {"status": "expired"}}
+    status = bounty["state"]["status"]
+    listing_status = opened["status"] if opened else ("claimed" if status == "paid" else status)
     return dict(id=value, kind=bounty["kind"], pattern=bounty["pattern"], amount=str(bounty["amount"]),
-                status=bounty["state"]["status"], opening=bounty["opening"], refund=bounty["refund"],
+                status=status, listing_status=listing_status, opening=bounty["opening"], refund=bounty["refund"],
                 funder=bounty["funder"], at=meta["height"],
                 activity=activity(db, where="t.bounty=?", args=(value,), size=20)["items"])
 

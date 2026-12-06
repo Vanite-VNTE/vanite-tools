@@ -5,8 +5,9 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import urlencode
 from vanite.sdk_mining import PUBLIC_V3, V3_NETWORK
+from .data import BOUNTY_FILTERS
 from .network import WINDOWS
 
 NETWORK_LABEL = "Public testnet v3" if V3_NETWORK == PUBLIC_V3 else "Local testnet v3"
@@ -47,11 +48,13 @@ def clock(stamp):
     return f'<time datetime="{d.isoformat()}" title="{d:%Y-%m-%d %H:%M:%S} UTC">{d:%b %d, %H:%M:%S} UTC</time>'
 
 
-def table(headers, values, empty):
-    if not values:
+def table(headers, values, empty, *, keep_headers=False):
+    if not values and not keep_headers:
         return f'<p class="empty">{e(empty)}</p>'
     head = "".join(f'<th scope="col">{e(x)}</th>' for x in headers)
     body = "".join("<tr>" + "".join("<td>" + x + "</td>" for x in row) + "</tr>" for row in values)
+    if not body:
+        body = f'<tr><td class="empty" colspan="{len(headers)}">{e(empty)}</td></tr>'
     return f'<div class="scrolltable" tabindex="0" role="region" aria-label="{e(headers[0])} table"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
@@ -243,20 +246,42 @@ def network_page(values, meta):
     return layout("Network", body + "</details>", "network", meta, live=True)
 
 
+def bounty_badge(status):
+    return f'<span class="bounty-status {e(status)}">{e(status.title())}</span>'
+
+
+def bounty_url(status):
+    return "/bounties" if status == "open" else "/bounties?" + urlencode({"status": status})
+
+
 def listing(kind, data, meta):
     items = data["items"]
+    newest = "/" + kind
     if kind == "blocks":
-        title, content = "Blocks", blocktable(items)
+        title, heading, content = "Blocks", "Canonical blocks", blocktable(items)
     elif kind == "transactions":
-        title, content = "Transactions", txtable(items)
+        title, heading, content = "Transactions", "Included transactions", txtable(items)
     else:
-        title = "Bounties"
-        content = table(["Vanity pattern","Bounty ID","Reward","Opening block","Term"],
-                        [(link("/bounty/"+t["bounty"],t["pattern"],"number"),identifier(t["bounty"],"bounty"),
-                          coins(t["amount"])+" VNTE",blocklink(t["height"]),f'{t["lifetime"]:,} blocks') for t in items],
-                        "No bounty openings in this selection.")
-    footer = '<div class="pager">' + link("/"+kind,"Newest") + (link("/"+kind+"?before="+quote(data["next"]),"Older entries") if data["next"] else "") + '</div>'
-    return layout(title, section("Canonical blocks" if kind=="blocks" else "Included transactions" if kind=="transactions" else "On-chain bounty openings", content) + footer, kind, meta)
+        title, heading = "Bounties", "On-chain bounties"
+        selected = data["filter"]
+        newest = bounty_url(selected)
+        filters = []
+        for status in BOUNTY_FILTERS:
+            current = ' aria-current="page"' if status == selected else ""
+            label = "All statuses" if status == "all" else status.title()
+            filters.append(f'<a href="{e(bounty_url(status))}"{current}>{e(label)}</a>')
+        content = '<div class="bounty-filters" role="group" aria-label="Filter bounties by status">' + "".join(filters) + '</div>'
+        empty = "No bounties in this selection." if selected == "all" else f"No {selected} bounties in this selection."
+        content += table(["Vanity pattern", "Status", "Bounty ID", "Reward", "Opening block", "Term"],
+                         [(link("/bounty/"+t["bounty"], t["pattern"], "number"), bounty_badge(t["status"]),
+                           identifier(t["bounty"], "bounty"), coins(t["amount"])+" VNTE",
+                           blocklink(t["height"]), f'{t["lifetime"]:,} blocks') for t in items],
+                         empty, keep_headers=True)
+    pager = link(newest, "Newest")
+    if data["next"]:
+        older = newest + ("&" if "?" in newest else "?") + urlencode({"before": data["next"]})
+        pager += link(older, "Older entries")
+    return layout(title, section(heading, content) + '<div class="pager">' + pager + '</div>', kind, meta)
 
 
 def record(kind, d, meta):
@@ -296,7 +321,7 @@ def record(kind, d, meta):
     else:
         title, active = "Vanity bounty", "bounties"
         body = section("Bounty details",details([("Pattern",e(d["kind"].title()+" · "+d["pattern"])),
-               ("Status",e(d["status"].title())),("Reward",coins(d["amount"])+" VNTE"),
+               ("Status",bounty_badge(d["listing_status"])),("Reward",coins(d["amount"])+" VNTE"),
                ("Bounty ID",identifier(d["id"],full=True)),("Funder",identifier(d["funder"],"address",True)),
                ("Opening block",blocklink(d["opening"])),("Refund height",blocklink(d["refund"]) if d["refund"]<=d["at"] else e(f'#{d["refund"]:,}')),
                ("State at",blocklink(d["at"]))])) + section("Bounty activity",txtable(d["activity"]))

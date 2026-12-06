@@ -28,12 +28,24 @@ def transfer():
     return raw, "0x" + sdk_tx.digest(bytes.fromhex(raw[2:])).hex()
 
 
+def bounty_opening(pattern, lifetime=6):
+    body = (protocol.encode(protocol.G) + b"\x01" + _compact(len(pattern)) + pattern.encode("ascii")
+            + (500000000).to_bytes(8, "little") + lifetime.to_bytes(4, "little"))
+    raw = signed(bytes([2, 1]) + body)
+    sender, nonce, _, _, _ = sdk_tx.decode(raw)
+    return raw, sdk_tx.bounty_id(V3_NETWORK.chain_id, sender, body, nonce)
+
+
+def bounty_action(tag, opening):
+    return signed(bytes([2, tag]) + bytes.fromhex(opening[2:]))
+
+
 class Chain:
     def __init__(self):
-        self.hashes, self.blocks = [], {}
+        self.hashes, self.blocks, self.failed = [], {}, {}
         self.add(GENESIS)
 
-    def add(self, block_hash, txs=(), *, stamp=None):
+    def add(self, block_hash, txs=(), *, stamp=None, failed=()):
         n = len(self.hashes)
         stamp = GENESIS_TIME + n * 60 if stamp is None else stamp
         job = stamp.to_bytes(8,"little") + bytes.fromhex("cd"*20) + protocol.encode(protocol.G) + bytes(16)
@@ -41,6 +53,7 @@ class Chain:
         self.blocks[block_hash] = {"header":{"number":hex(n),"parentHash":self.hashes[-1] if n else "0x"+"00"*32,
              "digest":{"logs":logs},"stateRoot":ident("state"),"extrinsicsRoot":ident("ext")},"extrinsics":list(txs)}
         self.hashes.append(block_hash)
+        self.failed[block_hash] = set(failed)
 
     def rpc(self, method, *args):
         if method == "vanity_tip":
@@ -50,7 +63,7 @@ class Chain:
         if method == "chain_getBlock":
             return {"block":self.blocks[args[0]]}
         if method == "vanity_outcomes":
-            return [(i, True, 1234) for i, _ in enumerate(self.blocks[args[0]]["extrinsics"])]
+            return [(i, i not in self.failed[args[0]], 1234) for i, _ in enumerate(self.blocks[args[0]]["extrinsics"])]
         if method == "system_health":
             return {"peers":1,"isSyncing":False}
         if method == "vanity_issuance":
@@ -156,13 +169,9 @@ class WebExplorerTest(unittest.TestCase):
         self.assertEqual(self.fetch("/api/block/0")["status"],200)
 
     def test_bounty_opening_id_is_both_a_transaction_and_a_bounty(self):
-        key = protocol.encode(protocol.G)
-        body = key + bytes([1]) + _compact(3) + b"abc" + (500000000).to_bytes(8,"little") + (1000).to_bytes(4,"little")
-        encoded = signed(bytes([2,1]) + body)
+        encoded, opening = bounty_opening("abc", 1000)
         self.node.add(ident("opening"), [encoded])
         self.index.step(self.db)
-        sender, nonce, _, _, _ = sdk_tx.decode(encoded)
-        opening = sdk_tx.bounty_id(V3_NETWORK.chain_id, sender, body, nonce)
         choices = json.loads(self.fetch("/api/search?q="+opening)["body"])
         self.assertEqual({m["type"] for m in choices["matches"]},{"Transaction","Bounty"})
         job, = json.loads(self.fetch("/api/bounties")["body"])["items"]
@@ -170,6 +179,69 @@ class WebExplorerTest(unittest.TestCase):
         for tag, name in [(2,"Claim bounty"),(3,"Refund bounty")]:
             row = decode_tx(4,0,signed(bytes([2,tag])+bytes.fromhex(opening[2:])))
             self.assertEqual((row[4],row[10]),(name,opening))
+
+    def test_bounty_status_at_deadline_and_after_reorg(self):
+        entries = [bounty_opening(pattern, lifetime) for pattern, lifetime in
+                   [("abc", 6), ("def", 6), ("fab", 6), ("bcd", 20), ("bad", 20)]]
+        expires, claimed, refunded, active, failed = [opening for _, opening in entries]
+        self.node.add(ident("openings"), [raw for raw, _ in entries], failed=[4])
+        self.node.add(ident("claims"), [bounty_action(2, claimed), bounty_action(2, expires)], failed=[1])
+        for height in range(5, 9):
+            self.node.add(ident(str(height)))
+        self.index.step(self.db)
+
+        def statuses():
+            return {t["bounty"]: t["status"] for t in json.loads(self.fetch("/api/bounties")["body"])["items"]}
+
+        before = {expires: "open", claimed: "claimed", refunded: "open", active: "open"}
+        self.assertEqual(statuses(), before)
+        self.node.add(ident("deadline"), [bounty_action(3, refunded), bounty_action(3, claimed)])
+        self.index.step(self.db)
+        self.assertEqual(statuses(), {expires: "expired", claimed: "claimed", refunded: "refunded", active: "open"})
+        html = self.fetch("/bounties")["body"]
+        self.assertIn(b'<th scope="col">Status</th>', html)
+        self.assertIn(b'href="/bounties" aria-current="page">Open</a>', html)
+        self.assertIn(active.encode(), html)
+        for opening in (expires, claimed, refunded, failed):
+            self.assertNotIn(opening.encode(), html)
+        for status, opening in (("claimed", claimed), ("expired", expires), ("refunded", refunded)):
+            item, = json.loads(self.fetch("/api/bounties?status=" + status)["body"])["items"]
+            self.assertEqual((item["bounty"], item["status"]), (opening, status))
+        self.assertIn(b"No refunded bounties", self.fetch("/bounties?status=refunded&before=0,0")["body"])
+
+        def archived_state(method, key, head):
+            self.assertEqual((method, key), ("vanity_bounty", claimed))
+            if head != self.node.hashes[8]:
+                return None
+            return dict(kind="prefix", pattern="def", amount=500000000, opening=3, refund=9,
+                        funder="0x" + "aa"*20, state={"status": "paid"})
+
+        self.node.state = archived_state
+        detail = json.loads(self.fetch("/api/bounty/" + claimed)["body"])
+        self.assertEqual((detail["status"], detail["listing_status"]), ("paid", "claimed"))
+        self.assertIn(b'>Claimed</span>', self.fetch("/bounty/" + claimed)["body"])
+        self.node.hashes.pop()
+        self.index.step(self.db)
+        self.assertEqual(statuses(), before)
+
+    def test_bounty_filter_paginates_matching_rows(self):
+        entries = [bounty_opening(f"{i:02x}") for i in range(43)]
+        self.node.add(ident("openings"), [raw for raw, _ in entries])
+        claimed = [opening for _, opening in entries[::2]]
+        self.node.add(ident("claims"), [bounty_action(2, opening) for opening in claimed])
+        self.index.step(self.db)
+        for status, expected in (("open", [opening for _, opening in entries[1::2]]), ("claimed", claimed)):
+            path = "/api/bounties?status=" + status
+            first = json.loads(self.fetch(path)["body"])
+            self.assertEqual(len(first["items"]), 20)
+            older = json.loads(self.fetch(path + "&before=" + first["next"])["body"])
+            self.assertEqual([row["bounty"] for row in first["items"] + older["items"]], expected[::-1])
+            self.assertIsNone(older["next"])
+        html = self.fetch("/bounties?status=claimed")["body"]
+        self.assertIn(b'href="/bounties?status=claimed&amp;before=', html)
+        self.assertIn(b'href="/bounties?status=claimed" class="">Newest</a>', html)
+        for query in ("status=invalid", "status=open&status=expired"):
+            self.assertEqual(self.fetch("/bounties?" + query)["status"], 400)
 
     def test_state_lookup_allowance_is_per_client(self):
         for i in range(6):

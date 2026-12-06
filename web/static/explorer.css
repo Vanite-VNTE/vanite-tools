@@ -67,6 +67,15 @@ button:hover { background:#0c394e; }
 .h1{--level:1}.h2{--level:2}.h3{--level:3}.h4{--level:4}.h5{--level:5}.h6{--level:6}.h7{--level:7}.h8{--level:8}.h9{--level:9}.h10{--level:10}.h11{--level:11}.h12{--level:12}.h13{--level:13}.h14{--level:14}.h15{--level:15}.h16{--level:16}.h17{--level:17}.h18{--level:18}.h19{--level:19}.h20{--level:20}
 .sheet { border:1px solid var(--line); border-radius:.45rem; margin:0 0 1.35rem; background:white; overflow:hidden; }
 .section-head { justify-content:space-between; gap:.8rem; padding:1.05rem clamp(1rem,2.3vw,1.65rem); }
+.bounty-filters { display:flex; flex-wrap:wrap; gap:.5rem; padding:0 clamp(1rem,2.3vw,1.65rem) 1rem; }
+.bounty-filters a { display:inline-flex; align-items:center; min-height:44px; padding:.45rem .9rem; border:1px solid var(--line); border-radius:.35rem; font-weight:600; font-size:.9rem; text-decoration:none; }
+.bounty-filters a:hover { text-decoration:underline; }
+.bounty-filters a[aria-current] { color:white; background:var(--navy); border-color:var(--navy); }
+.bounty-status { display:inline-block; padding:.12rem .6rem; border-radius:1rem; font-size:.82rem; font-weight:650; }
+.bounty-status.open { color:#205740; background:#e3f2e9; }
+.bounty-status.claimed { color:#235477; background:#e4eff8; }
+.bounty-status.expired { color:#63501c; background:#f8f0d9; }
+.bounty-status.refunded { color:#544b65; background:#efecf5; }
 .view,.pager a { font-size:.9rem; font-weight:650; }
 .scrolltable { overflow-x:auto; }
 table { width:100%; border-collapse:collapse; font-size:.92rem; text-align:left; white-space:nowrap; }

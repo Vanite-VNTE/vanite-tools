@@ -83,7 +83,18 @@ class Explorer:
             elif kind == "transactions":
                 values = data.activity(db, before)
             else:
-                values = data.activity(db, before, where="t.kind='Open bounty'")
+                selected = query.get("status", ["all" if api else "open"])
+                if len(selected) != 1 or selected[0] not in data.BOUNTY_FILTERS:
+                    raise data.PageError(400, "Choose open, claimed, expired, refunded or all.")
+                status = selected[0]
+                if status == "open":
+                    where, args = "t.height+t.lifetime>? AND t.status=?", (meta["height"], status)
+                elif status == "all":
+                    where, args = "", ()
+                else:
+                    where, args = "t.status=?", (status,)
+                values = data.activity(db, before, where, args, source="bounty_openings")
+                values["filter"] = status
             return 200, values if api else pages.listing(kind, values, meta), []
         if len(parts) == 2 and parts[0] in RECORDS:
             kind, value = parts

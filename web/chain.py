@@ -33,7 +33,19 @@ CREATE INDEX IF NOT EXISTS wire_hash ON txs(wire_id);
 CREATE INDEX IF NOT EXISTS senders ON txs(sender,height,pos);
 CREATE INDEX IF NOT EXISTS recipients ON txs(recipient,height,pos);
 CREATE INDEX IF NOT EXISTS bounty_activity ON txs(bounty,height,pos);
+CREATE INDEX IF NOT EXISTS bounty_actions ON txs(bounty,kind) WHERE bounty IS NOT NULL;
 CREATE INDEX IF NOT EXISTS action_types ON txs(kind,height,pos);
+CREATE VIEW IF NOT EXISTS bounty_openings AS
+SELECT opening.*,
+       CASE
+         WHEN EXISTS (SELECT 1 FROM txs action WHERE action.bounty=opening.bounty
+                      AND action.kind='Claim bounty') THEN 'claimed'
+         WHEN EXISTS (SELECT 1 FROM txs action WHERE action.bounty=opening.bounty
+                      AND action.kind='Refund bounty') THEN 'refunded'
+         WHEN opening.height + opening.lifetime <= (SELECT MAX(height) FROM blocks) THEN 'expired'
+         ELSE 'open'
+       END AS status
+FROM txs opening WHERE opening.kind='Open bounty';
 CREATE TABLE IF NOT EXISTS network(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
 """
 
