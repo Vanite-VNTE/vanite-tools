@@ -10,13 +10,9 @@ from .ledger import MIN_SEARCH_BLOCKS
 from . import protocol as ref
 from . import settings, transport
 from .ownership import FileLease
-from .sdk_mining import PUBLIC_V3, SdkMiningNode, rpc_hash
+from .public_rpc import PAGE, STORAGE_PREFIX, PublicWalletNode, wallet_connection
+from .sdk_mining import SdkMiningNode, rpc_hash
 from .sdk_tx import local_sign as desktop_sign
-
-# FRAME Twox128("Bounties") for both the pallet name and the storage map name.
-STORAGE_PREFIX = "0x" + "a37f719efab16103103a0c8c2c784ce1" * 2
-PAGE = 24
-
 
 @dataclass(frozen=True)
 class Bounty:
@@ -82,11 +78,11 @@ class SearchTarget:
 
 
 class BountyMarket:
-    def __init__(self, network, url, directory):
-        self.node = SdkMiningNode(url, network.chain_id)
-        # Only the operator's validating full node may receive a signed wallet action.
-        # Its fixed loopback endpoint is independent of the mining and listing URL.
-        self.wallet_node = SdkMiningNode(PUBLIC_V3.default_rpc, network.chain_id)
+    def __init__(self, network, url, directory, *, wallet_rpc=""):
+        self.wallet_node = wallet_connection(network, wallet_rpc)
+        # A mining or listing URL never chooses where signed transactions are sent.
+        self.node = (self.wallet_node if not url or url == self.wallet_node.url
+                     else SdkMiningNode(url, network.chain_id))
         self.directory = Path(directory)
         self.vault = settings.wallet_directory(self.directory) / "bounties" / network.chain_id.hex()
 
@@ -102,6 +98,9 @@ class BountyMarket:
         return job
 
     def page(self, head=None, cursor=None):
+        if isinstance(self.node, PublicWalletNode):
+            page = self.node.bounty_page(head, cursor)
+            return page["head"], [Bounty.from_record(i["id"], i["record"]) for i in page["items"]], page["next"]
         if head is None:
             head = self.node.tip()
         elif self.node.rpc("chain_getBlockHash", head["height"]) != head["hash"]:
@@ -163,7 +162,9 @@ class BountyMarket:
                 if method == "author_submitExtrinsic":
                     raise ValueError("The node rejected the signed transaction. Check pending actions and the wallet balance.") from None
                 raise
-        context = WalletContext(self.vault, wallet_rpc, node.tip, desktop_sign, cancel=cancel)
+        public = isinstance(node, PublicWalletNode)
+        context = WalletContext(self.vault, wallet_rpc, node.tip, desktop_sign, cancel=cancel,
+                                inclusion=node.inclusion if public else None, is_pending=node.pending if public else None)
         with FileLease(self.vault / "transactions", busy_message="Another wallet action is already running."):
             local_key = transport.decode(key_file.read_bytes())["private_key"]
             wallet = Wallet(genesis, context=context, participant_key=local_key)
@@ -190,6 +191,9 @@ class BountyMarket:
                 return wallet.show(wallet.ident(ident))
             if action == "recover":
                 return wallet.recover(wallet.ident(ident))
+            if pending and action == "claim" and pending.get("claim") == ident:
+                wallet.include_remote(pending["wire"], ident)
+                return self._paid_receipt(wallet.show(ident), address)
             if pending:
                 raise ValueError("Use Resume transaction before starting another wallet action.")
             if action == "send":

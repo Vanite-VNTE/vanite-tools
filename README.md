@@ -2,7 +2,9 @@
 
 ## Vanite Desktop
 
-Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. For solo mining and wallet operations, start the v0.3.0 node with `--chain public-v3 --no-mdns`. The wallet signs and submits through the validating full node at `http://127.0.0.1:9946`. The node selected in **Node settings** supplies solo work and public listings. Pool miners get work directly from the pool. For a private CPU rehearsal, use `--chain local-v3`, a separate data directory, and set `VANITE_NETWORK=local-v3` before launching the clients.
+Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. Wallets sign on your machine. By default, `https://rpc.vanite.org` serves balances, bounty listings and signed transactions. You can send VNTE, post and claim bounties, and mine with the pool on a machine without a node. [Public RPC status](https://rpc.vanite.org/readyz)
+
+For solo mining, start the v0.3.0 node with `--chain public-v3 --no-mdns`. In **Node settings**, you can select the solo mining node and the wallet RPC independently. To use your own validating node for wallet operations, set **Wallet and bounty RPC URL** to `http://127.0.0.1:9946` or use `vanite-wallet --wallet-rpc http://127.0.0.1:9946 status`. For a private CPU rehearsal, use `--chain local-v3`, a separate data directory, and set `VANITE_NETWORK=local-v3` before launching the clients.
 
 - **Wallet** shows spendable and locked test VNTE, the receiving address, and
   account activity from the selected chain. Review the amount, recipient, and
@@ -24,7 +26,7 @@ the portable archive.
 
 ## Reference commands
 
-The miner searches for blocks and optional vanity addresses, the wallet manages test VNTE and bounty settlement, and the explorer reads the selected chain. All three verify the selected v3 genesis and default to `http://127.0.0.1:9946`. [Node software](https://github.com/Vanite-VNTE/vanite-node) · [Protocol](https://github.com/Vanite-VNTE/vanite-docs)
+The miner searches for blocks and optional vanity addresses. The wallet manages test VNTE and bounty settlement through the public RPC. Solo mining and the command-line explorer default to the local node at `http://127.0.0.1:9946`. [Node software](https://github.com/Vanite-VNTE/vanite-node) · [Protocol](https://github.com/Vanite-VNTE/vanite-docs)
 
 ## Installation
 
@@ -55,7 +57,7 @@ Block-only mining needs no address pattern. The GPU checks both predicates when 
 
 Pool mode defaults to `stratum+tls://pool.vanite.org:3443` or `stratum+tcp://pool.vanite.org:3333`. Set `--pool URL` to use another `vanite/1` endpoint. The scheme selects the transport. TLS verifies the hostname and certificate. The miner submits shares under the public receiving address from `--recipient` or the local wallet, with an optional rig label. Accepted and rejected shares appear in the miner. Enter your receiving address on the dashboard to see pool credit and payouts. [Pool dashboard](https://pool.vanite.org/) · [Pool guide](https://github.com/Vanite-VNTE/vanite-docs/blob/main/POOL.md)
 
-Custom jobs use `--mode search` and default to `stratum+tls://pool.vanite.org:3444` with the `vanite/search/1` profile. Your miner chooses the search and verifies the blinded public base and work tag on every job. The prefix or suffix, wallet keys and recovery offsets stay on your computer. The pool credits shares to your pool payout address under PPLNS. A successful bounty claim pays the finder wallet. Bounty selection needs a synced node for listings and claiming uses your local validating node. Personal and friend searches can run with only the pool connection.
+Custom jobs use `--mode search` and default to `stratum+tls://pool.vanite.org:3444` with the `vanite/search/1` profile. Your miner chooses the search and verifies the blinded public base and work tag on every job. Wallet keys stay on your computer. The pool credits shares to your payout address under PPLNS. Use `vanite-wallet list` to find an opening, then run `vanite-miner --mode search --bounty 0x<opening-id>`. After a match, run `vanite-wallet claim 0x<opening-id>` from the same wallet. A successful claim pays the finder. Personal and friend searches use only the TLS pool connection.
 
 With `--gui`, explicit mode, pool and worker settings override saved settings. Use `--prefix HEX` or `--suffix HEX` for a personal search, or `--bounty ID` for an open listing. Review the settings and press **Start mining**.
 
@@ -83,7 +85,7 @@ vanite-wallet resume
 
 Amounts are in VNTE with eight decimal places. A signed SDK transaction pays a weight and length fee. The wallet approves at most one VNTE per transaction. An opening locks at least one VNTE for 6–1,440 blocks. Reference finders allow three opening confirmations and three blocks of inclusion margin. The standard wallet recommends at least seven blocks. The `post --allow-short-lifetime` option accepts a six-block listing. A single signed claim pays the finder and records the buyer's offset. The scalar becomes public when broadcast. Payment follows the selected PoW chain.
 
-The runtime automatically refunds due bounties in bounded batches. `vanite-wallet refund ID` can settle a due record immediately upon inclusion. `recover ID` uses the buyer's journal and archive state to recover an address after pruning. `show ID --at BLOCK_HASH` reads an archived record.
+The runtime automatically refunds due bounties in bounded batches. With your own node, `vanite-wallet --wallet-rpc http://127.0.0.1:9946 refund ID` can settle a due record immediately upon inclusion. `recover ID` uses the buyer's journal and archive state to recover an address after pruning. `show ID --at BLOCK_HASH` reads an archived record.
 
 The desktop and CLI generate a fresh buyer key for every bounty you post. The first time you recover a paid bounty, the wallet saves the verified address in its journal before exporting the spending key. Recovering again returns that same address, even if you move the exported file or the chain later selects another receipt. `vanite-wallet show ID` labels the wallet's saved choice as `selected_address`. Resume an interrupted posting from the same wallet. Post a new bounty for each additional address. Keep one active copy of the wallet when restoring a backup made before recovery.
 

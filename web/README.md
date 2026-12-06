@@ -39,6 +39,14 @@ The web process keeps keyed IP hashes in the claims database. Completed claims r
 
 ## Public reads
 
+### Wallet JSON-RPC
+
+Wallets submit one JSON-RPC 2.0 request per HTTPS `POST /` to `https://rpc.vanite.org`. They can read the selected tip, account balances and activity, bounded bounty pages, inclusion status and fees. The gateway relays signed v3 transfers, bounty openings and finder claims. The wallet signs locally. The node validates each transaction and charges its usual network fee. `GET /readyz` reports the selected height, genesis and sync status. [Public RPC status](https://rpc.vanite.org/readyz)
+
+Deploy `wallet-rpc.compose.yaml` as a separate stack on the explorer host. Set `WALLET_RPC_IMAGE` to the verified image, `EXPLORER_INDEX_VOLUME` to the canonical index volume, `NODE_NETWORK` and `VANITE_RPC` to the internal validating node, and `TUNNEL_NETWORK` and `VANITE_TRUSTED_PROXY` to the connector network and its exact IP. The gateway mounts the index read-only. Publish the hostname through Cloudflare Tunnel to `http://vanite-wallet-rpc:8080`. The gateway bounds individual requests, per-client traffic, bounty page sizes and upstream node calls.
+
+### Explorer HTTP API
+
 The **Network** tab shows the next block's difficulty and averages over the latest 60, 360 or 1,440 mined blocks. The default is 360. It derives each block's ASERT target from the indexed parent timestamp and height using the selected chain's genesis schedule. Difficulty is the node's integer block work, `floor(2^160 / (target + 1))`. Estimated network hashrate divides the sum of that work by the actual elapsed block time. Charts group consecutive blocks and recompute each group's rate from its work and time. Values use decimal hash units with two decimal places. Genesis contributes a starting time.
 
 | Path | Result |

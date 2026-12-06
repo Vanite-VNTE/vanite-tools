@@ -7,7 +7,7 @@ from . import keys, mining, protocol, sdk_tx, settings
 
 
 class PoolSearch:
-    def __init__(self, cfg, target, market, report):
+    def __init__(self, cfg, target, market, report, executor=None):
         vanity = cfg.get("vanity", {})
         self.output = Path(cfg["output_dir"])
         self.wallet = Path(cfg["personal_wallet"]) if cfg.get("personal_wallet") else None
@@ -21,6 +21,7 @@ class PoolSearch:
         self.chain = bytes.fromhex(cfg["public_chain_id"])
         self.bounty = self.finder = None
         self.check_at = 0
+        self.executor, self.pending = executor, None
         self.renew()
 
     def renew(self):
@@ -34,16 +35,34 @@ class PoolSearch:
             tag = secrets.token_bytes(16)
         self.fields = (base.hex(), tag.hex())
 
-    def refresh(self):
+    def still_open(self, selected):
+        head = self.market.node.tip()
+        record = self.market.node.rpc("vanity_bounty", selected.ident, head["hash"])
+        return selected.still_open(record, head["height"])
+
+    def refresh(self, height=None):
         selected = self.target.get() if self.target else None
-        if selected and (selected != self.bounty or time.monotonic() >= self.check_at):
-            head = self.market.node.tip()
-            record = self.market.node.rpc("vanity_bounty", selected.ident, head["hash"])
-            if not selected.still_open(record, head["height"]):
-                self.target.finish(selected)
-                self.report({"event": "bounty_unavailable", "id": selected.ident})
-                selected = None
-            self.check_at = time.monotonic() + 3
+        available = selected is None or height is None or selected.searchable(height)
+        now = time.monotonic()
+        if self.pending and self.pending[1].done():
+            checked, future = self.pending
+            self.pending = None
+            if selected == checked:
+                try:
+                    available = available and future.result()
+                except (ValueError, OSError):
+                    self.report({"event": "bounty_check_delayed", "id": selected.ident})
+        if selected and available and (selected != self.bounty or now >= self.check_at):
+            if self.executor and selected == self.bounty:
+                if self.pending is None:
+                    self.pending = selected, self.executor.submit(self.still_open, selected)
+            else:
+                available = self.still_open(selected)
+            self.check_at = now + (12 if self.executor else 3)
+        if selected and not available:
+            self.target.finish(selected)
+            self.report({"event": "bounty_unavailable", "id": selected.ident})
+            selected = None
         if selected != self.bounty:
             if selected and self.finder is None:
                 self.finder = bytes.fromhex(settings.local_wallet(self.market.directory)[0])

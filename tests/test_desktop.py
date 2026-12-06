@@ -139,7 +139,8 @@ class DesktopWalletTest(unittest.TestCase):
             self.assertFalse(pane.busy)
 
         try:
-            app = SimpleNamespace(node=tk.StringVar(root, LOCAL_V3.default_rpc), network=LOCAL_V3)
+            app = SimpleNamespace(node=tk.StringVar(root, LOCAL_V3.default_rpc),
+                                  wallet_rpc=tk.StringVar(root, LOCAL_V3.default_rpc), network=LOCAL_V3)
             pane = MarketplacePane(root, app)
             with patch.object(pane, "market", return_value=market), \
                  patch("vanite.bounty_market_gui.settings.local_wallet", return_value=("11" * 20, None)):

@@ -2,6 +2,7 @@
 from . import protocol, settings, transport
 from .chain_records import decode_block
 from .sdk_mining import rpc_hash
+from .public_rpc import PublicWalletNode
 
 
 def pending_transaction(directory, chain):
@@ -27,6 +28,9 @@ def account_state(node, address):
 
 def activity_page(node, address, head, before, cancel, size=32):
     """Page backward from one selected branch. Detect a reorg before returning."""
+    if isinstance(node, PublicWalletNode):
+        result = node.rpc("vanity_accountActivity", address, head["hash"], before[0] if before else head["height"])
+        return result["items"], result["next"]
     if before is None:
         height, block_hash = head["height"], head["hash"]
     else:

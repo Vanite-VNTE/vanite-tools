@@ -1,0 +1,38 @@
+services:
+  gateway:
+    image: ${WALLET_RPC_IMAGE:?set the verified wallet RPC image}
+    pull_policy: never
+    command: ["python", "-m", "web.wallet_rpc"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 192m
+    cpus: 1.0
+    pids_limit: 48
+    environment:
+      VANITE_INDEX: /var/lib/vanite-explorer/index-v3.sqlite3
+      VANITE_RPC: ${VANITE_RPC:?set the internal v3 node RPC origin}
+      VANITE_TRUSTED_PROXY: ${VANITE_TRUSTED_PROXY:?set the connector IP}
+    volumes:
+      - index:/var/lib/vanite-explorer:ro
+    networks:
+      node: {}
+      ingress:
+        aliases: [vanite-wallet-rpc]
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+volumes:
+  index:
+    external: true
+    name: ${EXPLORER_INDEX_VOLUME:?set the canonical explorer index volume}
+networks:
+  node:
+    external: true
+    name: ${NODE_NETWORK}
+  ingress:
+    external: true
+    name: ${TUNNEL_NETWORK}

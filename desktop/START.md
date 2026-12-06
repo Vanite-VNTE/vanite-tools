@@ -3,8 +3,9 @@
 Extract the entire archive. On Windows, launch `vanite-desktop.exe`. On Linux,
 run `./vanite-desktop` from the extracted folder in a graphical desktop session.
 
-For solo mining and wallet transactions, start the v0.3.0 node with `--chain public-v3 --no-mdns`. The public genesis is `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`.
-Wallet signing uses `http://127.0.0.1:9946`. Open **Node settings** to select a node for public listings and solo mining. GPU mining needs an OpenCL driver.
+You can use the wallet, join the pool and search bounties without installing a node. Desktop signs transactions locally and connects to `https://rpc.vanite.org` for balances, bounty listings, transfers and claims. [Public RPC status](https://rpc.vanite.org/readyz)
+
+For solo mining, start the v0.3.0 node with `--chain public-v3 --no-mdns`. The public genesis is `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. In **Node settings**, you can select separate solo mining and wallet RPC addresses. Use `http://127.0.0.1:9946` for your own node. GPU mining needs an OpenCL driver.
 CPU mode works with the worker in the archive.
 
 The **Wallet** tab shows your receiving address, balances, recent account

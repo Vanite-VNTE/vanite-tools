@@ -9,6 +9,7 @@ from .bounty_market import BountyMarket, SearchTarget
 from .ledger import MIN_SEARCH_BLOCKS
 from .sdk_mining import V3_NETWORK, PUBLIC_V2
 from .transport import public_origin
+from .public_rpc import wallet_origin
 
 
 def common(parser):
@@ -26,6 +27,7 @@ def wallet():
     parser = argparse.ArgumentParser(description="Manage a Vanite testnet wallet and vanity bounties")
     common(parser)
     parser.set_defaults(rpc=None)
+    parser.add_argument("--wallet-rpc", type=wallet_origin, help="trusted wallet endpoint for reads and signed transactions")
     parser.add_argument("--gui", action="store_true", help="open the Vanite desktop wallet")
     commands = parser.add_subparsers(dest="action")
     for name in ("address", "status", "resume", "list"):
@@ -66,7 +68,7 @@ def wallet():
     try:
         if args.gui:
             from .desktop import launch
-            return launch(args.directory, args.rpc)
+            return launch(args.directory, args.rpc, overrides={"wallet_rpc": args.wallet_rpc} if args.wallet_rpc else None)
         if args.action in ("create-request", "recover-receipt"):
             from . import keys
             directory = args.request_directory.expanduser().resolve()
@@ -83,7 +85,7 @@ def wallet():
         if args.action == "address":
             address, _ = settings.local_wallet(args.directory)
             return output({"address": "0x" + address})
-        market = BountyMarket(V3_NETWORK, args.rpc or V3_NETWORK.default_rpc, args.directory)
+        market = BountyMarket(V3_NETWORK, args.rpc, args.directory, wallet_rpc=args.wallet_rpc or "")
         if args.action == "show":
             from .sdk_mining import rpc_hash
             ident = "0x" + rpc_hash(args.id).hex()
@@ -145,12 +147,14 @@ def miner():
         url = args.rpc or V3_NETWORK.default_rpc
         target = SearchTarget()
         if args.bounty is not None:
-            target.select(BountyMarket(V3_NETWORK, url, args.directory).searchable_listing(args.bounty))
+            market = BountyMarket(V3_NETWORK, url if mode != "search" else "", args.directory,
+                                  wallet_rpc=args.wallet_rpc or "")
+            target.select(market.searchable_listing(args.bounty))
         if args.rig and not mode:
             parser.error("--rig needs a pool mode or --pool.")
         options = Options(pattern or "", url, args.backend or "cpu", args.device or "0",
                           args.recipient or "", bool(pattern), args.public_request or "", kind,
-                          mode or "solo", overrides.get("pool", ""), args.rig or "")
+                          mode or "solo", overrides.get("pool", ""), args.rig or "", args.wallet_rpc or "")
         run_session(V3_NETWORK, args.directory, options, threading.Event(),
                     lambda event: print(json.dumps(event), flush=True), target)
     except KeyboardInterrupt:

@@ -63,6 +63,8 @@ class WalletContext:
     margin: int = PARTICIPANT_MARGIN
     timeout: int = 300
     cancel: Event | None = None
+    inclusion: Callable | None = None
+    is_pending: Callable | None = None
 
 
 class Wallet:
@@ -146,17 +148,44 @@ class Wallet:
     def check_claim(self, ident, head):
         health = self.rpc("system_health")
         if health.get("isSyncing") is not False:
-            raise ValueError("The local validating node is syncing.")
+            raise ValueError("The validating node is syncing.")
         record = self.record(ident, head)
         if record["state"]["status"] != "open" or head["height"] + self.inclusion_margin() >= record["refund"]:
             raise ValueError("The claim is past its safe inclusion window.")
         if self.head()["hash"] != head["hash"]:
-            raise ValueError("The local chain changed. Review the bounty again.")
+            raise ValueError("The selected chain changed. Review the bounty again.")
         return record
+
+    def _inclusion(self, xt, ident, height, block, floor, seen):
+        if self.context.inclusion:
+            result = self.context.inclusion(ident, block)
+            if result is not None:
+                if result["transaction"] != ident or type(result["success"]) is not bool:
+                    raise ValueError("Invalid wallet transaction inclusion.")
+                ref.uint(result["height"], 64)
+                ref.uint(result["fee"], 64)
+                rpc_hash(result["block"])
+                if not floor <= result["height"] <= height:
+                    raise ValueError("The transaction is outside its signed block window.")
+            return result
+        while height >= floor and block not in seen:
+            item = self.rpc("chain_getBlock", block)["block"]
+            if xt in item["extrinsics"] and self.rpc("chain_getBlockHash", height) == block:
+                pos = item["extrinsics"].index(xt)
+                for index, ok, fee in self.rpc("vanity_outcomes", block):
+                    if index == pos:
+                        return {"height": height, "block": block, "success": ok, "fee": fee}
+                raise ValueError("The validating node has no dispatch outcome for this extrinsic.")
+            seen.add(block)
+            block = item["header"]["parentHash"]
+            height -= 1
+        return None
 
     def include_remote(self, wire, claim_id=None):
         xt = wire
         sender, nonce, _, tag, body = sdk_tx.decode(xt)
+        if self.context.inclusion and tag not in (0, 1, 2):
+            raise ValueError("This action requires your own validating node in Wallet RPC settings.")
         head = self.head()
         ident = "0x" + sdk_tx.digest(bytes.fromhex(wire[2:])).hex()
         pending = self.data.get("pending")
@@ -178,33 +207,19 @@ class Wallet:
             last = pending["height"] + sdk_tx.ERA_PERIOD
             if height > last:
                 height, block = last, self.rpc("chain_getBlockHash", last)
-            # Walk backwards from a selected head, including replacement blocks after a reorg.
-            while height >= floor and block not in seen:
-                item = self.rpc("chain_getBlock", block)["block"]
-                if (
-                    xt in item["extrinsics"]
-                    and self.rpc("chain_getBlockHash", height) == block
-                ):
-                    index = item["extrinsics"].index(xt)
-                    outcomes = self.rpc("vanity_outcomes", block)
-                    outcome = next(((ok, fee) for i, ok, fee in outcomes if i == index), None)
-                    if outcome is None:
-                        raise ValueError("The validating node has no dispatch outcome for this extrinsic.")
-                    success, fee = outcome
-                    if success:
-                        if tag == 1:
-                            job_id = sdk_tx.bounty_id(rpc_hash(self.genesis), sender, body, nonce)
-                            if job_id in self.jobs:
-                                self.jobs[job_id].update(open_height=height, open_block=block,
-                                                         refund=height + int.from_bytes(body[-4:], "little"))
-                    self.data.pop("pending")
-                    self.save()
-                    if not success:
-                        raise ValueError(f"The transaction failed on chain at height {height}. SDK fee {format_coins(fee, self.decimals)} VNTE.")
-                    return {"transaction": ident, "height": height, "block": block, "fee": fee}
-                seen.add(block)
-                block = item["header"]["parentHash"]
-                height -= 1
+            included = self._inclusion(xt, ident, height, block, floor, seen)
+            if included:
+                height, block, fee = included["height"], included["block"], included["fee"]
+                if included["success"] and tag == 1:
+                    job_id = sdk_tx.bounty_id(rpc_hash(self.genesis), sender, body, nonce)
+                    if job_id in self.jobs:
+                        self.jobs[job_id].update(open_height=height, open_block=block,
+                                                 refund=height + int.from_bytes(body[-4:], "little"))
+                self.data.pop("pending")
+                self.save()
+                if not included["success"]:
+                    raise ValueError(f"The transaction failed on chain at height {height}. SDK fee {format_coins(fee, self.decimals)} VNTE.")
+                return {"transaction": ident, "height": height, "block": block, "fee": fee}
             if head["height"] >= last:
                 self.data.pop("pending")
                 self.save()
@@ -233,7 +248,9 @@ class Wallet:
                 except ValueError:
                     # An acknowledgement may have been lost. Only clear a spent nonce after
                     # inspecting the selected chain. Each claim retry also rechecks its deadline.
-                    if xt not in self.rpc("author_pendingExtrinsics"):
+                    in_pool = self.context.is_pending(xt) if self.context.is_pending else xt in self.rpc("author_pendingExtrinsics")
+                    if not in_pool:
+                        # The acknowledgement and indexing can race. Recheck canonical inclusion before clearing a spent nonce.
                         if (
                             self.rpc(
                                 "vanity_account",
@@ -242,6 +259,9 @@ class Wallet:
                             )["nonce"]
                             > pending["nonce"]
                         ):
+                            observed = self.head()
+                            if self._inclusion(xt, ident, observed["height"], observed["hash"], floor, set()):
+                                continue
                             self.data.pop("pending")
                             self.save()
                         raise
@@ -355,7 +375,7 @@ class Wallet:
         a = self.rpc("vanity_bounty", ident, head["hash"])
         job = self.jobs.get(ident, {})
         refund = job.get("refund")
-        if a is None and "open_wire" in job:
+        if a is None and "open_wire" in job and self.context.inclusion is None:
             opening = job.get("open_height")
             if opening is None or self.rpc("chain_getBlockHash", opening) != job.get("open_block"):
                 # The same mortal opening can reappear at a different height after a reorg.

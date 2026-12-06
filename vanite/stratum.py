@@ -1,5 +1,6 @@
 """Vanite/1 pool sessions for the reference CPU and OpenCL worker."""
 from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import time
 from urllib.parse import urlsplit
 
 from . import mining, protocol, transport
+from .public_rpc import PublicWalletNode
 
 
 ENDPOINTS = {"tcp": "stratum+tcp://pool.vanite.org:3333", "tls": "stratum+tls://pool.vanite.org:3443",
@@ -225,7 +227,7 @@ def mine(session, name, cfg, stats, report, search=None):
     with ExitStack() as workers:
         while not session.stop.is_set():
             if search:
-                search.refresh()
+                search.refresh(session.job.puzzle.height - 1)
                 if search.fields != session.fields:
                     session.select_search(search.fields)
             session.poll()
@@ -300,7 +302,10 @@ def run(cfg, url, rig, stop, report, *, custom=False, search_target=None, bounty
             spool.mkdir(parents=True, exist_ok=True)
             locks.enter_context(mining.output_lock(spool))
         from .pool_search import PoolSearch
-        search = PoolSearch(cfg, search_target, bounty_market, report) if custom else None
+        executor = None
+        if custom and bounty_market and isinstance(bounty_market.node, PublicWalletNode):
+            executor = locks.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="bounty-status"))
+        search = PoolSearch(cfg, search_target, bounty_market, report, executor) if custom else None
         while not stop.is_set():
             try:
                 if search:

@@ -26,6 +26,7 @@ from . import transport
 from .mining_session import Options, opencl_devices, run_session
 from .bounty_market import BountyMarket, SearchTarget
 from .sdk_mining import V3_NETWORK, SdkMiningNode, SdkNetwork, rpc_hash
+from .public_rpc import default_wallet_rpc, wallet_origin
 from .wallet_gui import WalletPane
 
 
@@ -127,7 +128,8 @@ class MinerWindow:
             note = f"Ready to mine to {options.pool}."
         if bounty_id is not None:
             options = replace(options, personal_search=False, public_request="")
-            market = BountyMarket(network, options.node, self.directory)
+            market = BountyMarket(network, options.node if options.mode == "solo" else "", self.directory,
+                                  wallet_rpc=options.wallet_rpc)
             job = market.searchable_listing(bounty_id)
             self.search_target.select(job)
             note = f"Selected bounty {job.ident} ({job.kind} {job.pattern}). Press Start mining to search."
@@ -136,6 +138,7 @@ class MinerWindow:
         self.personal_search = tk.BooleanVar(root, options.personal_search)
         self.public_request = tk.StringVar(root, options.public_request)
         self.node = tk.StringVar(root, options.node)
+        self.wallet_rpc = tk.StringVar(root, options.wallet_rpc or default_wallet_rpc(network))
         self.mode = tk.StringVar(root, options.mode)
         self.pool_urls = self._pool_urls(options)
         self.last_mode = options.mode
@@ -462,8 +465,9 @@ class MinerWindow:
             if self.settings.is_file():
                 options = initial_options(self.directory, self.network)
                 self.node.set(options.node)
+                self.wallet_rpc.set(options.wallet_rpc or default_wallet_rpc(self.network))
             else:
-                options = Options(node=self.node.get(), backend="cpu")
+                options = Options(node=self.node.get(), wallet_rpc=self.wallet_rpc.get(), backend="cpu")
                 save_options(self.settings, options)
             self.pool_urls = self._pool_urls(options)
             self.mode.set(options.mode)
@@ -498,12 +502,15 @@ class MinerWindow:
         pane.pack(fill="both", expand=True)
         pane.columnconfigure(0, weight=1)
         address = tk.StringVar(dialog, self.node.get())
-        note = tk.StringVar(dialog, "Connect to a synced local Vanite node or a trusted HTTPS node.")
-        ttk.Label(pane, text="Vanite node RPC URL").grid(row=0, column=0, columnspan=2, sticky="w")
+        wallet = tk.StringVar(dialog, self.wallet_rpc.get())
+        note = tk.StringVar(dialog, "The wallet RPC reads bounties and broadcasts transactions you sign on this computer.")
+        ttk.Label(pane, text="Solo mining node RPC URL").grid(row=0, column=0, columnspan=2, sticky="w")
         entry = ttk.Entry(pane, textvariable=address, width=48)
         entry.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 8))
         entry.focus_set()
-        ttk.Label(pane, textvariable=note, wraplength=390).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(pane, text="Wallet and bounty RPC URL").grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Entry(pane, textvariable=wallet, width=48).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4,8))
+        ttk.Label(pane, textvariable=note, wraplength=390).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         def apply():
             if self.thread or self.market_busy() or (self.wallet_pane and self.wallet_pane.busy):
@@ -511,15 +518,17 @@ class MinerWindow:
                 return
             try:
                 rpc = transport.public_origin(address.get().strip() or self.network.default_rpc)
+                wallet_url = wallet_origin(wallet.get().strip() or default_wallet_rpc(self.network))
                 try:
                     options = initial_options(self.directory, self.network)
                 except (OSError, TypeError, ValueError):
                     options = Options(backend="cpu", personal_search=False)
-                save_options(self.settings, replace(options, node=rpc))
+                save_options(self.settings, replace(options, node=rpc, wallet_rpc=wallet_url))
             except (OSError, ValueError) as exc:
                 note.set(str(exc))
                 return
             self.node.set(rpc)
+            self.wallet_rpc.set(wallet_url)
             if self.search_target:
                 self.search_target.select(None)
             if self.marketplace:
@@ -531,10 +540,10 @@ class MinerWindow:
 
         ttk.Button(pane, text="Local v3 node setup", command=lambda: messagebox.showinfo("Local v3 node",
                    f"Run vanite-node --chain {os.environ.get('VANITE_NETWORK', 'public-v3')} --no-mdns. "
-                   "Wallet actions use 127.0.0.1:9946.", parent=self.root)).grid(
-            row=3, column=0, sticky="w", padx=(0, 8))
+                   "To use it for wallet actions, enter http://127.0.0.1:9946 in the wallet RPC field.", parent=self.root)).grid(
+            row=5, column=0, sticky="w", padx=(0, 8))
         ttk.Button(pane, text="Save connection", style="Go.TButton", command=apply).grid(
-            row=3, column=1, sticky="e")
+            row=5, column=1, sticky="e")
         dialog.bind("<Escape>", lambda _: dialog.destroy())
 
     def detect_devices(self):
@@ -581,7 +590,7 @@ class MinerWindow:
             options = Options(self.prefix.get(), self.node.get(), self.backend.get(),
                               self.device.get(), self.recipient.get(), self.personal_search.get(),
                               self.public_request.get(), self.match_kind.get(), self.mode.get(),
-                              self.pool.get(), self.rig.get()).checked()
+                              self.pool.get(), self.rig.get(), self.wallet_rpc.get()).checked()
             save_options(self.settings, options)
         except (OSError, ValueError) as exc:
             self._state("Check settings", str(exc), True)
@@ -611,8 +620,9 @@ class MinerWindow:
     def _work(self, options):
         try:
             job = self.search_target.get() if self.search_target else None
-            if job and BountyMarket(self.network, options.node or self.network.default_rpc,
-                                    self.directory).searchable_listing(job.ident) != job:
+            listing = options.node if options.mode == "solo" else ""
+            if job and BountyMarket(self.network, listing, self.directory,
+                                    wallet_rpc=options.wallet_rpc).searchable_listing(job.ident) != job:
                 raise ValueError("The selected bounty changed. Refresh the marketplace and choose it again.")
             stats = run_session(self.network, self.directory, options, self.stop, self.events.put, self.search_target)
             self.events.put({"event": "finished", "stats": stats})
@@ -658,7 +668,7 @@ class MinerWindow:
                 self.detail.set("No GPU has that index.")
             else:
                 self.detail.set("GPU selection was cancelled.")
-        elif kind in ("bounty_match", "bounty_unavailable", "search_changed"):
+        elif kind in ("bounty_match", "bounty_unavailable", "bounty_check_delayed", "search_changed"):
             self.marketplace.mining_event(event)
         elif kind == "friend_complete":
             self.personal_search.set(False)

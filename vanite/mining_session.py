@@ -11,9 +11,11 @@ from . import keys
 from .ownership import FileLease
 from .bounty_market import BountyMarket
 from .sdk_mining import SdkMiningNode
+from .public_rpc import wallet_origin
 
 
 def connection_arguments(parser):
+    parser.add_argument("--wallet-rpc", type=wallet_origin, help="trusted wallet RPC, defaults to the public v3 service")
     parser.add_argument("--mode", choices=("solo", "tcp", "tls", "search"),
                         help="solo node RPC, ordinary TCP/TLS pool, or TLS pool with miner-selected searches")
     parser.add_argument("--pool", help="Stratum URL, defaults to the public pool for the selected transport")
@@ -24,7 +26,7 @@ def connection_arguments(parser):
 
 
 def connection_overrides(args):
-    values = {key: getattr(args, key) for key in ("rig", "backend", "device", "recipient")
+    values = {key: getattr(args, key) for key in ("rig", "backend", "device", "recipient", "wallet_rpc")
               if getattr(args, key) is not None}
     pool = stratum.endpoint(args.pool, args.mode) if args.pool else ""
     mode = args.mode or (pool.partition("://")[0].removeprefix("stratum+") if pool else None)
@@ -48,6 +50,7 @@ class Options:
     mode: str = "solo"
     pool: str = ""
     rig: str = ""
+    wallet_rpc: str = ""
 
     @property
     def mask(self):
@@ -56,7 +59,7 @@ class Options:
     def checked(self):
         if type(self.personal_search) is not bool or not all(isinstance(value, str) for value in (
                 self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request, self.match_kind,
-                self.mode, self.pool, self.rig)):
+                self.mode, self.pool, self.rig, self.wallet_rpc)):
             raise ValueError("Invalid miner settings")
         if self.mode not in ("solo", *stratum.ENDPOINTS):
             raise ValueError("Choose Solo, Pool (TCP), Pool (TLS), or Pool + search (TLS).")
@@ -92,7 +95,7 @@ class Options:
             raise ValueError("Pool payouts require a nonzero receiving address.")
         request = str(Path(self.public_request).expanduser().resolve()) if self.public_request else ""
         return Options(prefix, node, backend, device, recipient, self.personal_search, request, self.match_kind,
-                       self.mode, pool, rig)
+                       self.mode, pool, rig, wallet_origin(self.wallet_rpc.strip()) if self.wallet_rpc.strip() else "")
 
 
 def gpu_work_sizes(device, prefix):
@@ -164,7 +167,8 @@ def run_session(network, directory, options, stop, report, search_target=None):
         cfg.update(spool_dir=cfg["output_dir"], output_dir=str(receipts),
                    vanity={"mode": "local", "patterns": [options.mask],
                            "public_request": request})
-    market = BountyMarket(network, url, directory) if search_target else None
+    listing = url if options.mode == "solo" else ""
+    market = BountyMarket(network, listing, directory, wallet_rpc=options.wallet_rpc) if search_target else None
     if options.mode == "search":
         return stratum.run(cfg, options.pool, options.rig, stop, report, custom=True,
                            search_target=search_target, bounty_market=market)

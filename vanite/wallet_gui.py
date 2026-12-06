@@ -13,10 +13,9 @@ from .ledger import parse_coins
 from .wallet_activity import account_state, activity_page, pending_transaction
 from .wallet_files import backup_wallet, create_wallet, open_wallet, receiving_address, restore_wallet
 from .wallet_import import import_v2
-from .sdk_mining import PUBLIC_V2
+from .sdk_mining import PUBLIC_V2, PUBLIC_V3
 
 
-EXPLORER = "http://127.0.0.1:8080"
 FEE = 100_000_000
 
 
@@ -24,6 +23,7 @@ class WalletPane(ttk.Frame):
     def __init__(self, parent, window):
         super().__init__(parent, padding=(0, 14, 0, 0))
         self.window = window
+        self.explorer = "https://explorer.vanite.org" if window.network == PUBLIC_V3 else "http://127.0.0.1:8080"
         self.root = window.root
         self.address = tk.StringVar(self)
         self.spendable = tk.StringVar(self, "—")
@@ -31,7 +31,7 @@ class WalletPane(ttk.Frame):
         self.connection = tk.StringVar(self, "Checking the local wallet…")
         self.pending = tk.StringVar(self)
         self.feedback = tk.StringVar(self)
-        self.activity_note = tk.StringVar(self, "Load activity from your local validator.")
+        self.activity_note = tk.StringVar(self, "Load activity from your wallet RPC.")
         self.busy = None
         self.ready = False
         self.free = None
@@ -213,19 +213,19 @@ class WalletPane(ttk.Frame):
         self.refresh()
 
     def _market(self):
-        return BountyMarket(self.window.network, self.window.node.get(), self.window.directory)
+        return BountyMarket(self.window.network, "", self.window.directory, wallet_rpc=self.window.wallet_rpc.get())
 
     def refresh(self):
         directory = self.window.directory
         network = self.window.network
-        url = self.window.node.get()
+        url = self.window.wallet_rpc.get()
 
         def read():
             address, _ = settings.local_wallet(directory)
             address = "0x" + address
             pending = pending_transaction(directory, network.chain_id)
             try:
-                node = BountyMarket(network, url, directory).wallet_node
+                node = BountyMarket(network, "", directory, wallet_rpc=url).wallet_node
                 return address, pending, account_state(node, address), None
             except (OSError, ValueError, KeyError, RuntimeError) as exc:
                 return address, pending, None, str(exc)
@@ -239,7 +239,7 @@ class WalletPane(ttk.Frame):
                 self.head = self.free = None
                 self.spendable.set("—")
                 self.held.set("—")
-                self.connection.set(f"Local validator unavailable. Check Vanite Node at 127.0.0.1:9946. {error}")
+                self.connection.set(f"Wallet RPC unavailable at {url}. {error}")
                 return
             self.head, health, balance = state
             self.ready = health.get("isSyncing") is False
@@ -259,7 +259,7 @@ class WalletPane(ttk.Frame):
 
     def open_address(self):
         if self.address.get():
-            webbrowser.open(EXPLORER + "/address/" + self.address.get())
+            webbrowser.open(self.explorer + "/address/" + self.address.get())
 
     def send_dialog(self):
         if not self.ready or self.busy or self.pending.get():
@@ -334,7 +334,7 @@ class WalletPane(ttk.Frame):
 
     def open_last_transfer(self):
         if self.last_transfer:
-            webbrowser.open(EXPLORER + "/tx/" + self.last_transfer)
+            webbrowser.open(self.explorer + "/tx/" + self.last_transfer)
 
     def load_activity(self, *, older=False):
         head = self.activity_head if older else self.head
@@ -364,7 +364,7 @@ class WalletPane(ttk.Frame):
     def open_activity(self):
         selection = self.table.selection()
         if selection:
-            webbrowser.open(EXPLORER + "/" + selection[0])
+            webbrowser.open(self.explorer + "/" + selection[0])
 
     def _can_change_files(self):
         if self.window.thread or self.busy or self.window.market_busy():

@@ -6,7 +6,7 @@ import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
-from . import settings, transport
+from . import settings
 from .bounty_market import Bounty, BountyMarket, MIN_SEARCH_BLOCKS, coins
 from .ledger import parse_coins
 
@@ -72,11 +72,10 @@ class MarketplacePane(ttk.Frame):
         self.after(15000, self._refresh_visible)
 
     def market(self):
-        url = self.window.node.get().strip() or self.window.network.default_rpc
-        return BountyMarket(self.window.network, transport.public_origin(url), self.window.directory)
+        return BountyMarket(self.window.network, "", self.window.directory, wallet_rpc=self.window.wallet_rpc.get())
 
     def on_show(self):
-        if not self.loaded or self.last_url != self.window.node.get() or (self.follow_head and time.monotonic() - self.last_read >= 15):
+        if not self.loaded or self.last_url != self.window.wallet_rpc.get() or (self.follow_head and time.monotonic() - self.last_read >= 15):
             self.refresh()
 
     def filters_changed(self):
@@ -143,7 +142,7 @@ class MarketplacePane(ttk.Frame):
             return
         old_head, old_cursor = self.head, self.cursor
         mine, include_closed = self.mine.get(), self.include_closed.get()
-        self.last_url = self.window.node.get()
+        self.last_url = self.window.wallet_rpc.get()
         self.summary.set("Reading bounties from the selected chain…")
         def read():
             if mine or ident:
@@ -172,7 +171,7 @@ class MarketplacePane(ttk.Frame):
                 jobs = [job for job in jobs if job.status == "open"]
             address, _ = settings.local_wallet(market.directory)
             try:
-                wallet_head = market.wallet_node.tip()
+                wallet_head = head if market.node is market.wallet_node else market.wallet_node.tip()
                 free = market.wallet_node.rpc("vanity_account", "0x" + address, wallet_head["hash"])["free"]
             except (OSError, ValueError):
                 free = None
@@ -270,6 +269,8 @@ class MarketplacePane(ttk.Frame):
         elif event["event"] == "bounty_unavailable":
             self.activity.set("The bounty changed or has too little time left. Block mining continues.")
             self.refresh()
+        elif event["event"] == "bounty_check_delayed":
+            self.activity.set("Waiting for the wallet RPC to recheck this bounty. Pool mining continues.")
         elif event.get("id"):
             job = self.window.search_target.get()
             if job:
