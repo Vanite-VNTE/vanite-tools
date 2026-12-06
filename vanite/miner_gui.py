@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 from uuid import uuid4
 
-from . import settings
+from . import settings, stratum
 from .protocol import unhex
 from . import keys as client
 from .keys import export_receipt_key as export_key
@@ -123,6 +123,8 @@ class MinerWindow:
             options = Options(node=network.default_rpc if isinstance(network, SdkNetwork) else "", personal_search=False)
             note = "Saved settings could not be read. Check the fields before starting."
         options = replace(options, **(overrides or {}), node=options.node if url is None else url).checked()
+        if options.mode != "solo":
+            note = f"Ready to mine to {options.pool}."
         if bounty_id is not None:
             options = replace(options, personal_search=False, public_request="")
             market = BountyMarket(network, options.node, self.directory)
@@ -134,6 +136,13 @@ class MinerWindow:
         self.personal_search = tk.BooleanVar(root, options.personal_search)
         self.public_request = tk.StringVar(root, options.public_request)
         self.node = tk.StringVar(root, options.node)
+        self.mode = tk.StringVar(root, options.mode)
+        self.pool_urls = dict(stratum.ENDPOINTS)
+        if options.pool:
+            self.pool_urls[options.pool.partition("://")[0].removeprefix("stratum+")] = options.pool
+        self.last_mode = options.mode
+        self.pool = tk.StringVar(root, self.pool_urls.get(options.mode, ""))
+        self.rig = tk.StringVar(root, options.rig)
         self.backend = tk.StringVar(root, options.backend.upper())
         self.device = tk.StringVar(root, options.device)
         self.recipient = tk.StringVar(root, options.recipient)
@@ -143,6 +152,8 @@ class MinerWindow:
         self.candidates = tk.StringVar(root, "0")
         self.accepted = tk.StringVar(root, "0")
         self.found = tk.StringVar(root, "0")
+        self.accepted_label = tk.StringVar(root)
+        self.result_label = tk.StringVar(root)
         self.payout = tk.StringVar(root, "")
         self.controls = []
         self._layout(start_tab)
@@ -199,6 +210,8 @@ class MinerWindow:
         root.option_add("*TCombobox*Listbox.foreground", FG)
         style.configure("TCheckbutton", background=CARD, foreground=FG, focuscolor=ACCENT)
         style.map("TCheckbutton", background=[("active", CARD)], foreground=[("disabled", MUTED)])
+        style.configure("TRadiobutton", background=BG, foreground=FG, focuscolor=ACCENT)
+        style.map("TRadiobutton", background=[("active", BG)], foreground=[("disabled", MUTED)])
         style.configure("TButton", background=CARD, foreground=FG, bordercolor=LINE,
                         lightcolor=CARD, darkcolor=CARD, focuscolor=ACCENT, padding=(10, 6))
         style.map("TButton", background=[("active", "#304555")], foreground=[("disabled", MUTED)])
@@ -251,11 +264,16 @@ class MinerWindow:
 
         mining_header = tk.Frame(body, bg=BG)
         mining_header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        mining_header.columnconfigure(0, weight=1)
-        label(mining_header, "Mining", size=13, bold=True).grid(sticky="w")
+        mining_header.columnconfigure(4, weight=1)
+        label(mining_header, "Mining mode", size=12, bold=True).grid(row=0, column=0, sticky="w", padx=(0, 10))
+        for col, (mode, title) in enumerate((("solo", "Solo"), ("tcp", "Pool (TCP)"), ("tls", "Pool (TLS)")), 1):
+            choice = ttk.Radiobutton(mining_header, text=title, value=mode, variable=self.mode,
+                                     command=self._mode_changed)
+            choice.grid(row=0, column=col, sticky="w", padx=(0, 6))
+            self.controls.append(choice)
         self.badge = label(mining_header, textvariable=self.status, color=ACCENT, bold=True, padx=12, pady=4)
         self.badge.configure(bg=CARD)
-        self.badge.grid(row=0, column=1, sticky="e")
+        self.badge.grid(row=0, column=4, sticky="e")
 
         setup = tk.Frame(body, bg=CARD, padx=14, pady=10)
         setup.grid(row=1, column=0, sticky="ew")
@@ -280,8 +298,8 @@ class MinerWindow:
         self.kind_entry.grid(row=3, column=0, sticky="ew", padx=(0, 10))
         self.prefix_entry = ttk.Entry(setup, textvariable=self.prefix, style="Code.TEntry")
         self.prefix_entry.grid(row=3, column=1, columnspan=2, sticky="ew")
-        label(setup, "Friend’s public request (leave blank for your own address)", size=9, color=MUTED).grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        request_label = label(setup, "Friend’s public request (leave blank for your own address)", size=9, color=MUTED)
+        request_label.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 2))
         request = tk.Frame(setup, bg=CARD)
         request.columnconfigure(0, weight=1)
         request.grid(row=5, column=0, columnspan=3, sticky="ew")
@@ -295,12 +313,24 @@ class MinerWindow:
         menu.add_command(label="Recover returned receipt…", command=self.recover_receipt)
         owner.configure(menu=menu)
         owner.grid(row=0, column=2, sticky="ew")
+        self.solo_fields = (search, self.kind_entry, self.prefix_entry, request_label, request)
+        self.pool_fields = tk.Frame(setup, bg=CARD)
+        self.pool_fields.grid(row=2, column=0, rowspan=4, columnspan=3, sticky="ew", pady=(9, 2))
+        self.pool_fields.columnconfigure(0, weight=1)
+        label(self.pool_fields, "Pool URL", size=9, color=MUTED, bold=True).grid(row=0, column=0, sticky="w")
+        label(self.pool_fields, "Rig name (optional)", size=9, color=MUTED).grid(row=0, column=1, sticky="w")
+        pool_entry = ttk.Entry(self.pool_fields, textvariable=self.pool, width=32, style="Code.TEntry")
+        pool_entry.grid(row=1, column=0, sticky="ew", padx=(0, 10))
+        rig_entry = ttk.Entry(self.pool_fields, textvariable=self.rig, width=16)
+        rig_entry.grid(row=1, column=1, sticky="ew")
+        label(self.pool_fields, "Choose Solo for personal vanity and bounty searches.", size=9, color=MUTED).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         label(setup, "Reward address (blank uses the active wallet)", size=9, color=MUTED, bold=True).grid(
             row=6, column=0, columnspan=3, sticky="w", pady=(8, 2))
         recipient = ttk.Entry(setup, textvariable=self.recipient, style="Code.TEntry")
         recipient.grid(row=7, column=0, columnspan=3, sticky="ew")
         self.controls.extend((backend, self.device_entry, search, self.kind_entry, self.prefix_entry,
-                              self.request_entry, choose, recipient))
+                              self.request_entry, choose, recipient, pool_entry, rig_entry))
 
         action = tk.Frame(body, bg=BG)
         action.grid(row=2, column=0, sticky="ew", pady=(12, 10))
@@ -316,11 +346,12 @@ class MinerWindow:
         metrics = tk.Frame(body, bg=BG)
         metrics.grid(row=3, column=0, sticky="ew", pady=(0, 12))
         for i, (name, var) in enumerate((("Candidate rate", self.rate), ("Candidates", self.candidates),
-                                        ("Accepted blocks", self.accepted), ("Vanity matches", self.found))):
+                                        (self.accepted_label, self.accepted), (self.result_label, self.found))):
             metrics.columnconfigure(i, weight=1, uniform="metric")
             tile = tk.Frame(metrics, bg=CARD, padx=10, pady=6)
             tile.grid(row=0, column=i, sticky="nsew", padx=(0, 2 if i < 3 else 0))
-            label(tile, name, size=9, color=MUTED).pack(anchor="w")
+            caption = {"textvariable": name} if isinstance(name, tk.StringVar) else {"text": name}
+            label(tile, size=9, color=MUTED, **caption).pack(anchor="w")
             label(tile, textvariable=var, size=15, bold=True, fixed=True).pack(anchor="w")
 
         if self.search_target is not None:
@@ -368,6 +399,7 @@ class MinerWindow:
             (self.prefix_entry if self.personal_search.get() else self.toggle).focus_set()
         self.tabs.bind("<<NotebookTabChanged>>", self._show_tab)
         root.after_idle(self._show_tab)
+        self._controls()
         root.update_idletasks()
         root.minsize(max(700, shell.winfo_reqwidth()), shell.winfo_reqheight())
 
@@ -378,7 +410,32 @@ class MinerWindow:
         if self.marketplace and selected == str(self.marketplace):
             self.marketplace.on_show()
 
+    def _mode_changed(self):
+        if self.last_mode in self.pool_urls:
+            self.pool_urls[self.last_mode] = self.pool.get()
+        self.last_mode = self.mode.get()
+        if self.last_mode != "solo":
+            self.pool.set(self.pool_urls[self.last_mode])
+            if self.search_target:
+                self.search_target.select(None)
+        self._controls()
+        self.accepted.set("0")
+        self.found.set("0")
+        self.detail.set("Ready to start " + ("solo mining." if self.last_mode == "solo" else "pool mining."))
+
     def _controls(self):
+        solo = self.mode.get() == "solo"
+        for field in self.solo_fields:
+            if solo:
+                field.grid()
+            else:
+                field.grid_remove()
+        if solo:
+            self.pool_fields.grid_remove()
+        else:
+            self.pool_fields.grid()
+        self.accepted_label.set("Accepted blocks" if solo else "Accepted shares")
+        self.result_label.set("Vanity matches" if solo else "Rejected shares")
         for widget in self.controls:
             widget.state(["disabled"] if self.thread else ["!disabled"])
         if self.backend.get() == "CPU":
@@ -399,9 +456,19 @@ class MinerWindow:
         self._wallet_paths(directory)
         try:
             if self.settings.is_file():
-                self.node.set(initial_options(self.directory, self.network).node)
+                options = initial_options(self.directory, self.network)
+                self.node.set(options.node)
             else:
-                save_options(self.settings, Options(node=self.node.get(), backend="cpu"))
+                options = Options(node=self.node.get(), backend="cpu")
+                save_options(self.settings, options)
+            self.pool_urls = dict(stratum.ENDPOINTS)
+            if options.pool:
+                self.pool_urls[options.pool.partition("://")[0].removeprefix("stratum+")] = options.pool
+            self.mode.set(options.mode)
+            self.last_mode = options.mode
+            self.pool.set(self.pool_urls.get(options.mode, ""))
+            self.rig.set(options.rig)
+            self._controls()
         except (OSError, TypeError, ValueError):
             self.detail.set("Check node settings for this wallet before mining.")
         self.recipient.set("")
@@ -507,14 +574,19 @@ class MinerWindow:
             self._state("Stopping", "Finishing the current batch and saving results.")
             return
         try:
+            if bounty is not None and self.mode.get() != "solo":
+                raise ValueError("Choose Solo on the Miner tab to search for a bounty.")
             options = Options(self.prefix.get(), self.node.get(), self.backend.get(),
                               self.device.get(), self.recipient.get(), self.personal_search.get(),
-                              self.public_request.get(), self.match_kind.get()).checked()
+                              self.public_request.get(), self.match_kind.get(), self.mode.get(),
+                              self.pool.get(), self.rig.get()).checked()
             save_options(self.settings, options)
         except (OSError, ValueError) as exc:
             self._state("Check settings", str(exc), True)
             return
         self.personal_search.set(options.personal_search)
+        if options.mode != "solo":
+            self.pool.set(options.pool)
         if bounty is not None:
             self.search_target.select(bounty)
         self.stop.clear()
@@ -527,7 +599,8 @@ class MinerWindow:
         self.device_name = ""
         self.rate.set("0 /s")
         self.payout.set("")
-        self._state("Connecting", "Checking the node’s testnet identity and sync status.")
+        self._state("Connecting", "Checking the node’s testnet identity and sync status." if options.mode == "solo"
+                    else f"Connecting to {options.pool}.")
         self.toggle.configure(text="Stop mining")
         self.thread = threading.Thread(target=self._work, args=(options,), name="vanity-miner")
         self._controls()
@@ -545,6 +618,8 @@ class MinerWindow:
             self.events.put({"event": "finished", "error": str(exc)})
 
     def _mining_detail(self):
+        if self.mode.get() != "solo":
+            return f"{self.pool.get()} · {self.device_name}"
         job = self.search_target.get() if self.search_target else None
         if job:
             mode = f"Bounty {job.kind} {job.pattern}"
@@ -611,8 +686,8 @@ class MinerWindow:
                 self.blocks = stats["blocks_accepted"]
                 self.match_count = stats["vanity_deliveries"]
                 self.candidates.set(f"{self.candidate_count:,}")
-                self.accepted.set(f"{self.blocks:,}")
-                self.found.set(f"{self.match_count:,}")
+                self.accepted.set(f"{stats.get('shares_accepted', self.blocks):,}")
+                self.found.set(f"{stats.get('shares_rejected', self.match_count):,}")
             if kind == "finished":
                 self.thread.join()
                 self.thread = None
@@ -764,7 +839,7 @@ class MinerWindow:
 
 
 def launch(manifest, directory, url=None, *, overrides=None, bounty_id=None, start_tab="miner",
-           remember_wallet=None):
+           remember_wallet=None, start_mining=False):
     root = tk.Tk()
     try:
         network = gui_network(manifest)
@@ -774,8 +849,10 @@ def launch(manifest, directory, url=None, *, overrides=None, bounty_id=None, sta
         root.destroy()
         return
     try:
-        MinerWindow(root, network, directory, url, overrides=overrides, bounty_id=bounty_id,
-                    start_tab=start_tab, remember_wallet=remember_wallet)
+        window = MinerWindow(root, network, directory, url, overrides=overrides, bounty_id=bounty_id,
+                             start_tab=start_tab, remember_wallet=remember_wallet)
+        if start_mining:
+            root.after_idle(window.toggle_mining)
     except Exception:
         root.destroy()
         raise

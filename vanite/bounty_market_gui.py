@@ -232,6 +232,9 @@ class MarketplacePane(ttk.Frame):
             self.clipboard_append(job.ident)
 
     def search(self):
+        if self.window.mode.get() != "solo":
+            self.activity.set("Choose Solo on the Miner tab to search for a bounty.")
+            return
         job = self.selected()
         if not job:
             return

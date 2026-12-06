@@ -105,7 +105,7 @@ def _atomic_json(path, value):
 
 
 @contextmanager
-def _output_lock(output):
+def output_lock(output):
     """OS-released lock: a killed miner can restart without stale lock cleanup."""
     path = Path(output) / "miner.lock"
     with path.open("a+b") as stream:
@@ -499,11 +499,11 @@ def run(config, *, stop_event=None, max_batches=None, max_blocks=None, worker_fa
         raise ValueError("A bounty search needs its SDK marketplace")
     output = Path(config.get("output_dir", "vanite-miner-output")).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    with _output_lock(output):
+    with output_lock(output):
         spool = Path(config.get("spool_dir", output)).resolve()
         spool.mkdir(parents=True, exist_ok=True)
         if spool.resolve() != output.resolve():
-            with _output_lock(spool):
+            with output_lock(spool):
                 return _run_locked(config, stop_event=stop_event, max_batches=max_batches, max_blocks=max_blocks,
                     worker_factory=worker_factory, request_fn=request_fn, logger=logger,
                     search_target=search_target, bounty_market=bounty_market)

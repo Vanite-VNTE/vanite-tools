@@ -107,13 +107,12 @@ def wallet():
 
 
 def miner():
+    from .mining_session import Options, connection_arguments, connection_overrides, run_session
     parser = argparse.ArgumentParser(description="Mine Vanite blocks and optionally search for an address")
     common(parser)
     parser.set_defaults(rpc=None)
     parser.add_argument("--gui", action="store_true", help="open Vanite Desktop on the Miner tab")
-    parser.add_argument("--backend", choices=("cpu", "gpu"))
-    parser.add_argument("--device", help="OpenCL device index")
-    parser.add_argument("--recipient", help="reward address, defaults to your local wallet")
+    connection_arguments(parser)
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--bounty", help="search for this bounty while mining")
     search.add_argument("--prefix", help="vanity prefix to search for while mining")
@@ -127,25 +126,31 @@ def miner():
     if args.public_request and (args.bounty or (not args.gui and not (pattern or "").strip())):
         parser.error("--public-request needs a direct prefix or suffix search.")
     try:
-        from .mining_session import Options, run_session
+        overrides = connection_overrides(args)
+        mode = overrides.get("mode")
+        if mode in ("tcp", "tls") and (args.bounty or pattern is not None or args.public_request):
+            parser.error("Personal and bounty searches require --mode solo.")
         if args.gui:
             from .miner_gui import launch
-            overrides = {k: getattr(args, k) for k in ("backend", "device", "recipient")
-                         if getattr(args, k) is not None}
+            if args.bounty:
+                overrides["mode"] = "solo"
             if pattern is not None:
-                overrides.update(prefix=pattern, match_kind=kind)
+                overrides.update(prefix=pattern, match_kind=kind, mode="solo")
             if pattern is not None or args.bounty is not None:
                 overrides["personal_search"] = bool(pattern)
                 overrides["public_request"] = ""
             if args.public_request:
-                overrides.update(public_request=args.public_request, personal_search=True)
+                overrides.update(public_request=args.public_request, personal_search=True, mode="solo")
             return launch(None, args.directory, args.rpc, overrides=overrides, bounty_id=args.bounty)
         url = args.rpc or V3_NETWORK.default_rpc
         target = SearchTarget()
         if args.bounty is not None:
             target.select(BountyMarket(V3_NETWORK, url, args.directory).searchable_listing(args.bounty))
+        if args.rig and not mode:
+            parser.error("--rig needs --mode tcp, --mode tls or --pool.")
         options = Options(pattern or "", url, args.backend or "cpu", args.device or "0",
-                          args.recipient or "", bool(pattern), args.public_request or "", kind)
+                          args.recipient or "", bool(pattern), args.public_request or "", kind,
+                          mode or "solo", overrides.get("pool", ""), args.rig or "")
         run_session(V3_NETWORK, args.directory, options, threading.Event(),
                     lambda event: print(json.dumps(event), flush=True), target)
     except KeyboardInterrupt:

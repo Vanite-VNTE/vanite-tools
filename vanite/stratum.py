@@ -1,0 +1,270 @@
+"""Vanite/1 pool sessions for the reference CPU and OpenCL worker."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import select
+import socket
+import ssl
+import time
+from urllib.parse import urlsplit
+
+from . import mining, protocol, transport
+
+
+ENDPOINTS = {"tcp": "stratum+tcp://pool.vanite.org:3333", "tls": "stratum+tls://pool.vanite.org:3443"}
+
+
+def endpoint(value, mode=None):
+    if not isinstance(value, str) or len(value) > 512 or not value.isascii() or any(
+            ord(c) <= 32 or ord(c) == 127 or c == "\\" for c in value):
+        raise ValueError("Enter a Stratum pool URL with a hostname and port.")
+    uri = urlsplit(value)
+    if (uri.scheme not in ("stratum+tcp", "stratum+tls") or not uri.hostname or not uri.port
+            or uri.username is not None or uri.password is not None or uri.path not in ("", "/")
+            or uri.query or uri.fragment):
+        raise ValueError("Enter stratum+tcp://host:port or stratum+tls://host:port.")
+    if mode and uri.scheme != "stratum+" + mode:
+        raise ValueError("The pool URL must use the selected transport.")
+    return f"{uri.scheme}://{uri.netloc.lower()}"
+
+
+@dataclass(frozen=True)
+class Job:
+    ident: str
+    preheader: bytes
+    puzzle: protocol.Header
+    zeros: int
+
+    def header(self):
+        return self.puzzle
+
+    @classmethod
+    def parse(cls, params, chain, difficulty):
+        if not isinstance(params, list) or len(params) != 4:
+            raise ValueError("Invalid Stratum job parameters")
+        ident, raw, target, clean = params
+        preheader = protocol.unhex(raw, 205)
+        puzzle = protocol.Header.parse(preheader)
+        commitment, _ = protocol.challenge(puzzle)
+        share_target = int.from_bytes(protocol.unhex(target, 20), "big")
+        zeros = len(target) - len(target.lstrip("0"))
+        if (puzzle.version != 1 or puzzle.chain_id != chain or ident != commitment.hex()
+                or type(clean) is not bool or puzzle.target > share_target or zeros > 10
+                or target != "0" * zeros + "f" * (40 - zeros)
+                or (difficulty is not None and difficulty != 16 ** zeros)):
+            raise ValueError("Pool job has an invalid network, commitment or target")
+        return cls(ident, preheader, puzzle, zeros)
+
+
+class Stopped(Exception):
+    """Stop requested while waiting for the pool."""
+
+
+class Session:
+    def __init__(self, sock, chain, stop):
+        self.sock, self.chain, self.stop = sock, chain, stop
+        self.pending = bytearray()
+        self.sequence = 0
+        self.difficulty = None
+        self.job = None
+        self.valid_jobs = []
+        self.last_job = time.monotonic()
+
+    def message(self, deadline=None):
+        while True:
+            if self.stop.is_set():
+                raise Stopped()
+            end = self.pending.find(b"\n")
+            if end > 8192 or (end < 0 and len(self.pending) > 8192):
+                raise ValueError("Oversized Stratum message")
+            if end >= 0:
+                raw = bytes(self.pending[:end])
+                del self.pending[:end + 1]
+                msg = transport.decode(raw)
+                if not isinstance(msg, dict):
+                    raise ValueError("Invalid Stratum message")
+                return msg
+            remaining = 0 if deadline is None else deadline - time.monotonic()
+            if deadline is not None and remaining <= 0:
+                raise TimeoutError("Pool response timed out")
+            buffered = isinstance(self.sock, ssl.SSLSocket) and self.sock.pending()
+            if not buffered and not select.select([self.sock], [], [], min(.25, remaining))[0]:
+                if deadline is None:
+                    return None
+                continue
+            try:
+                data = self.sock.recv(8192)
+            except socket.timeout:
+                if deadline is None:
+                    return None
+                continue
+            if not data:
+                raise ConnectionError("Pool closed the connection")
+            self.pending.extend(data)
+
+    def notify(self, msg):
+        params = msg.get("params")
+        if msg.get("method") == "mining.set_difficulty":
+            if not isinstance(params, list) or len(params) != 1 or type(params[0]) is not int or params[0] < 1:
+                raise ValueError("Invalid Stratum difficulty")
+            self.difficulty = params[0]
+        elif msg.get("method") == "mining.notify":
+            job = Job.parse(params, self.chain, self.difficulty)
+            if params[3]:
+                self.valid_jobs.clear()
+            if job.ident not in self.valid_jobs:
+                self.valid_jobs = (self.valid_jobs + [job.ident])[-2:]
+            self.job, self.last_job = job, time.monotonic()
+
+    def request(self, method, params):
+        self.sequence += 1
+        self.sock.sendall(transport.canonical({"id": self.sequence, "method": method, "params": params}) + b"\n")
+        deadline = time.monotonic() + 15
+        while True:
+            msg = self.message(deadline)
+            if msg.get("method"):
+                self.notify(msg)
+            elif type(msg.get("id")) is int and msg["id"] == self.sequence:
+                return msg
+            else:
+                raise ValueError("Unexpected Stratum response ID")
+
+    def login(self, name):
+        reply = self.request("mining.subscribe", ["vanite/1"])
+        result = reply.get("result")
+        if (reply.get("error") or not isinstance(result, list) or len(result) != 3
+                or not isinstance(result[1], str) or not re.fullmatch("[0-9a-f]{6}", result[1])
+                or type(result[2]) is not int or result[2] != 5):
+            raise ValueError("Pool did not assign a vanite/1 counter range")
+        self.start = int(result[1], 16) << 40
+        reply = self.request("mining.authorize", [name, "x"])
+        if reply.get("error") or reply.get("result") is not True:
+            raise ValueError("Pool rejected the payout address or worker name")
+        deadline = time.monotonic() + 15
+        while self.job is None:
+            self.notify(self.message(deadline))
+
+    def poll(self):
+        for _ in range(32):
+            msg = self.message()
+            if msg is None:
+                break
+            self.notify(msg)
+        if time.monotonic() - self.last_job > 120:
+            raise TimeoutError("Pool stopped sending jobs")
+
+
+@contextmanager
+def connect(url, chain, stop, name):
+    uri = urlsplit(endpoint(url))
+    with socket.create_connection((uri.hostname, uri.port), timeout=6) as raw:
+        if uri.scheme == "stratum+tls":
+            context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            sock = context.wrap_socket(raw, server_hostname=uri.hostname)
+        else:
+            sock = raw
+        with sock:
+            sock.settimeout(1)
+            session = Session(sock, chain, stop)
+            session.login(name)
+            yield session
+
+
+def submit(session, name, job, counter, report, stats):
+    while job.ident in session.valid_jobs:
+        reply = session.request("mining.submit", [name, job.ident, f"{counter:016x}"])
+        if reply.get("result") is True and not reply.get("error"):
+            stats["shares_accepted"] += 1
+            report({"event": "share_accepted", "job": job.ident, "counter": f"{counter:016x}"})
+            return
+        error = reply.get("error")
+        if not isinstance(error, list) or len(error) < 2:
+            raise ValueError("Invalid Stratum share acknowledgement")
+        if error[0] == 20 and str(error[1]).lower().startswith("pool busy"):
+            if session.stop.wait(.25):
+                raise Stopped()
+            session.poll()
+            continue
+        stats["shares_rejected"] += 1
+        report({"event": "share_rejected", "code": error[0], "reason": str(error[1])[:160]})
+        if error[0] in (24, 25):
+            raise ConnectionError("Pool requested a fresh worker session")
+        return
+
+
+def mine(session, worker, name, cfg, stats, report):
+    cursors = {}
+    count = min(cfg.get("batch_count", 256), 1 << 20)
+    while not session.stop.is_set():
+        session.poll()
+        job = session.job
+        cursors = {ident: value for ident, value in cursors.items() if ident in session.valid_jobs}
+        start = cursors.get(job.ident, session.start)
+        remaining = session.start + (1 << 40) - start
+        if remaining == 0:
+            raise ConnectionError("Requesting a fresh pool counter range")
+        limit = min(worker.metadata["max_batch"], 8 * 16 ** job.zeros, remaining)
+        count = min(count, limit)
+        patterns = ["0" * job.zeros or "?"]
+        began = time.monotonic()
+        while True:
+            try:
+                batch = worker.batch(job, start, count, patterns)
+                if not batch.get("record_overflow"):
+                    break
+            except RuntimeError as exc:
+                if "capture overflow" not in str(exc):
+                    raise
+            if count == 1:
+                raise ValueError("Worker overflowed a single counter")
+            if session.stop.is_set():
+                raise Stopped()
+            count = max(1, count // 2)
+        mining.validate_batch(job, start, count, patterns, batch)
+        elapsed = max(.001, time.monotonic() - began)
+        cursors[job.ident] = start + count
+        stats["candidates"] += batch["finite"]
+        stats["batches"] += 1
+        hits = ([batch["block"]] if batch["block"] else []) + batch["witnesses"]
+        session.poll()
+        for counter in dict.fromkeys(hit["counter"] for hit in hits):
+            submit(session, name, job, counter, report, stats)
+        count = max(1, min(count * 2, int(count * .3 / elapsed), worker.metadata["max_batch"]))
+        report({"event": "mining_batch", **stats})
+
+
+def run(cfg, url, rig, stop, report):
+    name = "0x" + cfg["recipient"] + ("." + rig if rig else "")
+    output = Path(cfg["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    stats = dict(batches=0, candidates=0, shares_accepted=0, shares_rejected=0, blocks_accepted=0, vanity_deliveries=0)
+    delay = 1
+    with mining.output_lock(output):
+        while not stop.is_set():
+            try:
+                with connect(url, bytes.fromhex(cfg["public_chain_id"]), stop, name) as session:
+                    report({"event": "connected", "node": url, "recipient": cfg["recipient"], "worker": name})
+                    worker = mining.Worker(cfg, output)
+                    try:
+                        report({"event": "worker_ready", "metadata": worker.metadata})
+                        before = stats["batches"]
+                        try:
+                            mine(session, worker, name, cfg, stats, report)
+                        finally:
+                            if stats["batches"] > before:
+                                delay = 1
+                    finally:
+                        worker.close()
+            except Stopped:
+                break
+            except ssl.SSLCertVerificationError as exc:
+                raise ValueError(f"TLS certificate verification failed for {url}: {exc.verify_message}") from exc
+            except OSError as exc:
+                if stop.is_set():
+                    break
+                report({"event": "mining_retry", "error": str(exc), "retry_seconds": delay})
+                stop.wait(delay)
+                delay = min(30, delay * 2)
+    return stats

@@ -2,7 +2,7 @@
 
 ## Vanite Desktop
 
-Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. Start the v0.3.0 node with `--chain public-v3 --no-mdns`. The wallet signs and submits through the validating full node at `http://127.0.0.1:9946`. The node selected in **Node settings** supplies mining work and public listings. For a private CPU rehearsal, use `--chain local-v3`, a separate data directory, and set `VANITE_NETWORK=local-v3` before launching the clients.
+Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. For solo mining and wallet operations, start the v0.3.0 node with `--chain public-v3 --no-mdns`. The wallet signs and submits through the validating full node at `http://127.0.0.1:9946`. The node selected in **Node settings** supplies solo work and public listings. Pool miners get work directly from the pool. For a private CPU rehearsal, use `--chain local-v3`, a separate data directory, and set `VANITE_NETWORK=local-v3` before launching the clients.
 
 - **Wallet** shows spendable and locked test VNTE, the receiving address, and
   account activity from the selected chain. Review the amount, recipient, and
@@ -11,9 +11,8 @@ Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c2
   or an older v2 wallet, and makes password-encrypted backups. Restore into a
   new folder and compare its receiving address. Keep your working wallet and
   any separately created friend-request folders private.
-- **Miner** supports CPU and OpenCL GPU mining. Pay block rewards to the active
-  wallet or a chosen address, and search for a personal or friend's prefix or
-  suffix while mining. Use **My requests** to create a public request and
+- **Miner** supports solo and pooled mining on CPU and OpenCL GPU. Choose **Pool (TLS)** for an encrypted connection to the public pool, **Pool (TCP)** for plain TCP or **Solo** to mine through a node. Set the reward address or use the active wallet. In Solo mode you can also search for a personal or friend's prefix or
+  suffix. Use **My requests** to create a public request and
   recover a returned receipt.
 - **Bounties** lets you browse, post, search and claim. It hides paid and
   expired jobs by default. Use **Include paid and expired** to view closed
@@ -43,13 +42,17 @@ cargo build --manifest-path worker/Cargo.toml --locked --release
 
 ~~~sh
 vanite-miner --gui
-vanite-miner --backend cpu
+vanite-miner --mode solo --backend cpu
+vanite-miner --mode tls --backend gpu --device 0 --rig rig1
+vanite-miner --mode tcp --backend cpu
 vanite-miner --backend gpu --device 0 --bounty 0x<opening-id>
 ~~~
 
 Block-only mining needs no address pattern. The GPU checks both predicates when a bounty is selected. The GUI marketplace lists and pages through jobs, shows the buyer's pattern and expiry, and lets the finder save a match and claim it. Use Ctrl+C to stop the command-line miner. `--recipient` sets the block reward address. Bounty payouts use the finder account bound to the work and the signed claim.
 
-With `--gui`, explicit `--rpc`, `--backend`, `--device` and `--recipient` override saved settings. Use `--prefix HEX` for a personal search or `--bounty ID` to select an open bounty on the chosen node. Review the settings and press **Start mining**.
+Pool mode defaults to `stratum+tls://pool.vanite.org:3443` or `stratum+tcp://pool.vanite.org:3333`. Set `--pool URL` to use another `vanite/1` endpoint. The scheme selects the transport. TLS verifies the hostname and certificate. The miner submits shares under the public receiving address from `--recipient` or the local wallet, with an optional rig label. Accepted and rejected shares appear in the miner. Enter your receiving address on the dashboard to see pool credit and payouts. [Pool dashboard](https://pool.vanite.org/) · [Pool guide](https://github.com/Vanite-VNTE/vanite-docs/blob/main/POOL.md)
+
+With `--gui`, explicit mode, pool and worker settings override saved settings. Use `--prefix HEX` for a personal search or `--bounty ID` to select an open bounty on the chosen solo node. Review the settings and press **Start mining**.
 
 ### Search for a friend
 

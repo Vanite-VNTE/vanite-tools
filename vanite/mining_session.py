@@ -5,12 +5,33 @@ from pathlib import Path
 import re
 import subprocess
 
-from . import mining, settings, transport
+from . import mining, settings, stratum, transport
 from .keys import private_directory
 from . import keys
 from .ownership import FileLease
 from .bounty_market import BountyMarket
 from .sdk_mining import SdkMiningNode
+
+
+def connection_arguments(parser):
+    parser.add_argument("--mode", choices=("solo", "tcp", "tls"), help="solo node RPC or pooled Stratum mining")
+    parser.add_argument("--pool", help="Stratum URL, defaults to the public pool for the selected transport")
+    parser.add_argument("--rig", help="optional pool worker label")
+    parser.add_argument("--backend", choices=("cpu", "gpu"))
+    parser.add_argument("--device", help="OpenCL device index")
+    parser.add_argument("--recipient", help="reward address, defaults to your local wallet")
+
+
+def connection_overrides(args):
+    values = {key: getattr(args, key) for key in ("rig", "backend", "device", "recipient")
+              if getattr(args, key) is not None}
+    pool = stratum.endpoint(args.pool, args.mode) if args.pool else ""
+    mode = args.mode or (pool.partition("://")[0].removeprefix("stratum+") if pool else None)
+    if mode:
+        values.update(mode=mode, pool=pool)
+    if mode == "solo" and args.rig:
+        raise ValueError("--rig is a pool worker label.")
+    return values
 
 
 @dataclass(frozen=True)
@@ -23,6 +44,9 @@ class Options:
     personal_search: bool = False
     public_request: str = ""
     match_kind: str = "prefix"
+    mode: str = "solo"
+    pool: str = ""
+    rig: str = ""
 
     @property
     def mask(self):
@@ -30,13 +54,24 @@ class Options:
 
     def checked(self):
         if type(self.personal_search) is not bool or not all(isinstance(value, str) for value in (
-                self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request, self.match_kind)):
+                self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request, self.match_kind,
+                self.mode, self.pool, self.rig)):
             raise ValueError("Invalid miner settings")
+        if self.mode not in ("solo", "tcp", "tls"):
+            raise ValueError("Choose solo, TCP or TLS mining.")
+        pool = self.pool.strip()
+        if self.mode != "solo":
+            pool = stratum.endpoint(pool or stratum.ENDPOINTS[self.mode], self.mode)
+        elif pool:
+            pool = stratum.endpoint(pool)
+        rig = self.rig.strip()
+        if rig and not re.fullmatch("[A-Za-z0-9_-]{1,32}", rig):
+            raise ValueError("Use 1–32 letters, digits, underscores or hyphens for the rig name.")
         if self.match_kind not in ("prefix", "suffix"):
             raise ValueError("Choose prefix or suffix for the vanity search.")
-        search = self.personal_search and bool(self.prefix.strip())
+        search = self.mode == "solo" and self.personal_search
         prefix = self.prefix.strip().lower().removeprefix("0x")
-        if self.personal_search and not prefix:
+        if search and not prefix:
             raise ValueError("Enter a vanity pattern or clear the search option.")
         if search and not re.fullmatch(r"[a-f0-9?]{1,40}", prefix):
             raise ValueError("Enter 1–40 hex digits. A ? matches any one digit.")
@@ -52,8 +87,11 @@ class Options:
         recipient = self.recipient.strip().lower().removeprefix("0x")
         if self.recipient.strip() and not re.fullmatch(r"[0-9a-f]{40}", recipient):
             raise ValueError("The reward address must contain 40 hex digits")
+        if self.mode != "solo" and recipient == "0" * 40:
+            raise ValueError("Pool payouts require a nonzero receiving address.")
         request = str(Path(self.public_request).expanduser().resolve()) if self.public_request else ""
-        return Options(prefix, node, backend, device, recipient, search, request, self.match_kind)
+        return Options(prefix, node, backend, device, recipient, self.personal_search, request, self.match_kind,
+                       self.mode, pool, rig)
 
 
 def gpu_work_sizes(device, prefix):
@@ -82,7 +120,10 @@ def opencl_devices(worker):
 def run_session(network, directory, options, stop, report, search_target=None):
     options = options.checked()
     url = options.node or network.default_rpc
-    SdkMiningNode(url, network.chain_id).ready()
+    if options.mode == "solo":
+        SdkMiningNode(url, network.chain_id).ready()
+    elif search_target and search_target.get():
+        raise ValueError("Bounty searches require Solo mode.")
     if stop.is_set():
         return
     cfg = settings.mining_config(network, directory, url, options.backend,
@@ -93,7 +134,10 @@ def run_session(network, directory, options, stop, report, search_target=None):
         if selected is None:
             raise ValueError("GPU index is outside the OpenCL device list. Choose an available index or CPU.")
         bounty = search_target.get() if search_target else None
-        cfg.update(gpu_work_sizes(selected, options.mask if options.personal_search else ""))
+        cfg.update(gpu_work_sizes(selected, options.mask if options.mode == "solo" and options.personal_search else ""))
+        if options.mode != "solo":
+            # Keep the initial OpenCL dispatch responsive to Stratum job changes.
+            cfg["lanes"] = min(cfg["lanes"], 1 << 18)
         if bounty:
             initial = gpu_work_sizes(selected, bounty.mask)
             # Keep enough lanes for the configured mining mode when the bounty finishes.
@@ -101,6 +145,8 @@ def run_session(network, directory, options, stop, report, search_target=None):
             cfg["batch_count"] = initial["batch_count"]
         if stop.is_set():
             return
+    if options.mode != "solo":
+        return stratum.run(cfg, options.pool, options.rig, stop, report)
     if options.personal_search:
         chain = directory / network.chain_id.hex()
         if options.public_request:
