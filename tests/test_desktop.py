@@ -7,6 +7,7 @@ import hashlib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from tk_window import close_window
 
 from vanite import keys, protocol
 from vanite.bounty_market import Bounty, SearchTarget
@@ -26,7 +27,7 @@ class DesktopLayoutTest(unittest.TestCase):
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable ({exc})")
         root.attributes("-alpha", 0)
-        self.addCleanup(root.destroy)
+        self.addCleanup(close_window, root)
         self.addCleanup(root.tk.call, "tk", "scaling", root.tk.call("tk", "scaling"))
         for dpi in (96, 144, 192):
             root.tk.call("tk", "scaling", dpi / 72)
@@ -59,7 +60,7 @@ class DesktopLayoutTest(unittest.TestCase):
             root = tk.Tk()
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable ({exc})")
-        self.addCleanup(root.destroy)
+        self.addCleanup(close_window, root)
         root.attributes("-alpha", 0)
         page = ttk.Frame(root)
         page.pack(fill="both", expand=True)
@@ -215,7 +216,7 @@ class DesktopWalletTest(unittest.TestCase):
             self.assertFalse(pane.busy)
 
         try:
-            app = SimpleNamespace(search_target=SearchTarget(), node=tk.StringVar(root, LOCAL_V3.default_rpc),
+            app = SimpleNamespace(search_target=SearchTarget(), auto_claim_directories=lambda: (), node=tk.StringVar(root, LOCAL_V3.default_rpc),
                                   wallet_rpc=tk.StringVar(root, LOCAL_V3.default_rpc), network=LOCAL_V3)
             pane = MarketplacePane(root, app)
             with patch.object(pane, "market", return_value=market), \
@@ -232,4 +233,4 @@ class DesktopWalletTest(unittest.TestCase):
                 self.assertEqual(set(pane.jobs), {job.ident for job in active})
             pane.shutdown()
         finally:
-            root.destroy()
+            close_window(root)

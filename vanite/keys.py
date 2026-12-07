@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from cryptography.hazmat.primitives.asymmetric import ec
 from . import protocol as ref
 from . import transport
@@ -38,6 +38,37 @@ def write_private(path,text):
 
 def replace_private(path, data):
     publish_private(path, data, replace=True)
+
+
+def export_private_file(destination, data):
+    """Publish a new owner-only file, including when the chosen folder is shared."""
+    destination = Path(destination)
+    with TemporaryDirectory(dir=destination.parent) as scratch:
+        private = private_directory(Path(scratch) / "private")
+        staged = private / "export"
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            if os.name == "nt":
+                import ctypes
+                import msvcrt
+                flags = ctypes.c_uint32()
+                handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+                supported = ctypes.windll.kernel32.GetVolumeInformationByHandleW(
+                    handle, None, 0, None, None, ctypes.byref(flags), None, 0)
+                if not supported or not flags.value & 0x8:  # FILE_PERSISTENT_ACLS
+                    raise PermissionError("Choose a destination that supports Windows file permissions.")
+            else:
+                mode = os.fstat(stream.fileno())
+                if mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
+                    raise PermissionError("The destination cannot enforce owner-only permissions.")
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            owner_acl(staged, directory=False)
+            staged.rename(destination)
+        else:
+            os.link(staged, destination)
 
 
 def publish_private(path, data, *, replace):

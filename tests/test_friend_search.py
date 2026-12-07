@@ -119,7 +119,8 @@ class FriendSearchTest(unittest.TestCase):
         except tk.TclError:
             self.skipTest("A desktop display is unavailable")
         window.withdraw()
-        self.addCleanup(window.destroy)
+        from tk_window import close_window
+        self.addCleanup(close_window, window)
         app = miner_gui.MinerWindow(window, V3_NETWORK, self.finder)
         with patch.object(miner_gui, "launch") as launch, \
                 patch.object(sys, "argv", ["vanite-miner", "--gui", "--prefix", "cafe"]):

@@ -13,10 +13,11 @@ When **Synced** appears, Desktop automatically uses the node for balances, trans
 
 ## Wallet and mining
 
-The **Wallet** tab shows your receiving address, balances, recent account
-activity and the status of pending transactions. Use **Wallet files** to open
-or create a wallet, import a Vanite key, or create and restore an encrypted
-backup. Your working keys are private files on disk. Each direct request has a single owner copy and one delivered key. Portable wallet backups include completed personal requests.
+Use the **Wallet address** dropdown to choose which address receives and sends funds. The balances, activity and pending transaction belong to that address. Desktop remembers your selection. An existing wallet opens with its original address and history.
+
+Under **Manage addresses**, choose **New address** to generate another key, **Import private key…** to paste a 64-digit hex key, or **Import key file…** to open a raw hex or Vanite JSON key export. Importing an address you already own selects it. **Export private key…** writes the selected address’s key to a new, unencrypted `.hex` file. Anyone with that file can spend from that address.
+
+Use **Wallet files → Back up wallet…** to save all addresses and their bounty and transaction records for this network in one password-encrypted backup. Restore it into a new folder. Portable backups also include completed personal requests. Keep separately created friend-request folders private.
 
 In **Miner**, choose **Pool (TLS)** to join the 0% fee public pool over an encrypted connection, **Pool (TCP)** to use its plain TCP port, or **Solo** to mine blocks with a node. The pool URLs are prefilled. Choose CPU or GPU and press **Start mining**. GPU mode requires an OpenCL driver. Pool mining uses your active wallet’s receiving address unless you enter another reward address. Watch **Accepted shares**, then look up the address on the [pool dashboard](https://pool.vanite.org/).
 
@@ -30,7 +31,7 @@ again returns the first address you recovered from it. Post a new bounty for
 another address. Turn on **Include closed** to browse claimed and expired listings.
 
 To claim automatically in **Solo** or **Pool + search (TLS)**, enable **Bounties → Auto-claim matches**.
-Desktop remembers this setting for the current wallet and network. When your miner saves a new bounty match,
+Desktop remembers this setting for the finder address and network. Switching the spending address during mining keeps current work and its claims with the original finder. New sessions use the selected address by default. When your miner saves a new bounty match,
 your finder wallet signs and submits the claim in the background. Keep enough test VNTE in that wallet for the
 network fee, capped at 1 VNTE per claim. The Bounties page shows when the chain confirms payment.
 Turning the setting off pauses queued claims. When enabled again, Desktop picks up eligible saved work.

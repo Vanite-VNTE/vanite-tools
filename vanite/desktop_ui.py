@@ -227,6 +227,8 @@ def layout_tiles(parent, tiles, *, gap=6):
 
     def fit(_):
         nonlocal previous
+        if not all(tile.winfo_exists() for tile in tiles):
+            return
         widest = max(tile.winfo_reqwidth() for tile in tiles)
         columns = max(1, min(len(tiles), (parent.winfo_width() + gap) // (widest + gap)))
         if len(tiles) == 4 and columns == 3:

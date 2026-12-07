@@ -4,6 +4,7 @@ import tempfile
 import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
+from tk_window import close_window
 
 from vanite.bounty_market_gui import MarketplacePane
 from vanite.desktop_node import NodeState, probe, supervise
@@ -61,7 +62,7 @@ class DesktopRouteTests(unittest.TestCase):
         except tk.TclError:
             self.skipTest("Tk requires a display")
         self.root.withdraw()
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(close_window, self.root)
         for owner in (WalletPane, MarketplacePane):
             stub = patch.object(owner, "refresh")
             stub.start()

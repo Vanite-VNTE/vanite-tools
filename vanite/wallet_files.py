@@ -1,7 +1,7 @@
 """Create or import offline accounts and protect portable testnet backups."""
 from base64 import b64decode, b64encode
 import json
-import os
+from itertools import chain as join_iterators
 from pathlib import Path, PurePosixPath
 import re
 import secrets
@@ -13,25 +13,11 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from . import keys, protocol, settings, transport
 from .ownership import FileLease
+from .wallet_accounts import WalletAccounts, open_wallet, read_secret, receiving_address
 
 
 MAGIC = b"Vanite wallet backup\0\x01"
 MAX_BACKUP = 64 * 1024 * 1024
-MAX_KEY_FILE = 16_384
-
-
-def receiving_address(value):
-    text = value.strip().lower().removeprefix("0x")
-    if not re.fullmatch(r"[0-9a-f]{40}", text):
-        raise ValueError("Enter a Vanite address with 40 hexadecimal digits.")
-    return "0x" + text
-
-
-def open_wallet(directory):
-    path = settings.wallet_directory(directory)
-    if not (path / "buyer-key.json").is_file() or not (path / "public-request.json").is_file():
-        raise ValueError("Choose a folder that contains an existing Vanite wallet.")
-    return "0x" + settings.local_wallet(directory)[0]
 
 
 def _install(directory, populate):
@@ -48,28 +34,7 @@ def _install(directory, populate):
 
 
 def create_wallet(directory, *, key_file=None):
-    secret = None
-    if key_file is not None:
-        try:
-            with Path(key_file).open("rb") as stream:
-                raw = stream.read(MAX_KEY_FILE + 1)
-            if len(raw) > MAX_KEY_FILE:
-                raise ValueError
-            text = raw.decode("utf-8-sig").strip()
-            record = transport.decode(text.encode()) if text.startswith("{") else {"private_key": text}
-            if record.get("purpose") == "direct-v3":
-                raise ValueError("Use the recovered vanity key export.")
-            value = record["private_key"].strip().lower().removeprefix("0x")
-            if not re.fullmatch(r"[0-9a-f]{64}", value):
-                raise ValueError
-            secret = int(value, 16)
-            point = keys.public_from_secret(secret)
-            if "address" in record and receiving_address(record["address"]) != "0x" + protocol.address(point).hex():
-                raise ValueError
-            if "public_key" in record and record["public_key"] != protocol.encode(point).hex():
-                raise ValueError
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise ValueError("Choose a Vanite key export or a file containing one valid private scalar.") from exc
+    secret = read_secret(key_file) if key_file is not None else None
     return _install(directory, lambda stage: keys.create(stage / "wallet", secret=secret))
 
 
@@ -81,7 +46,7 @@ def _backup_roots(directory, chain):
     }
 
 
-def _backup_name(name, chain):
+def _account_file(name, chain):
     root_key = r"(?:buyer-key\.json|public-request\.json|vanity-[0-9a-f]{40}\.hex)"
     receipt = r"receipt-[a-zA-Z0-9_-]+\.json"
     journal = rf"(?:0x{chain}|match-[0-9a-f]{{64}}|buyer-[0-9a-f]{{64}})\.json"
@@ -95,21 +60,18 @@ def _cipher(password, salt):
     return AESGCM(Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password.encode("utf-8")))
 
 
-def backup_wallet(directory, chain, destination, password):
-    if len(password) < 12:
-        raise ValueError("Use a backup password with at least 12 characters.")
-    directory = Path(directory).resolve()
-    address = open_wallet(directory)
-    files, size = {}, 0
+def _collect_account(directory, chain, prefix, files, size):
     roots = _backup_roots(directory, chain)
     with FileLease(roots["wallet"] / "bounties" / chain / "transactions",
                    busy_message="The wallet is submitting a transaction. Back it up after that action."):
-        for prefix, root in roots.items():
+        for section, root in roots.items():
             if not root.is_dir():
                 continue
-            for path in root.rglob("*"):
-                name = prefix + "/" + path.relative_to(root).as_posix()
-                if not _backup_name(name, chain) or not path.is_file():
+            paths = (join_iterators(root.glob("*.json"), root.glob("*.hex"), (root / "bounties" / chain).glob("*.json"))
+                     if section == "wallet" else root.rglob("*"))
+            for path in paths:
+                name = section + "/" + path.relative_to(root).as_posix()
+                if not _account_file(name, chain) or not path.is_file():
                     continue
                 if path.resolve() != path:
                     raise ValueError("A wallet file is linked outside its folder.")
@@ -131,42 +93,27 @@ def backup_wallet(directory, chain, destination, password):
                 size += len(raw)
                 if size > MAX_BACKUP:
                     raise ValueError("The wallet files are too large for a single backup.")
-                files[name] = b64encode(raw).decode("ascii")
-    payload = json.dumps({"genesis": chain, "address": address, "files": files}).encode()
+                files[prefix + name] = b64encode(raw).decode("ascii")
+    return size
+
+
+def backup_wallet(directory, chain, destination, password):
+    if len(password) < 12:
+        raise ValueError("Use a backup password with at least 12 characters.")
+    accounts = WalletAccounts(directory)
+    address = open_wallet(accounts.directory)
+    files, size = {}, 0
+    with FileLease(accounts.additional, wait=5, busy_message="Another wallet address operation is running."):
+        for item in accounts.addresses():
+            prefix = "" if item == address else f"wallet/addresses/{item[2:]}/"
+            size = _collect_account(accounts.account(item), chain, prefix, files, size)
+        active = open_wallet(accounts.active_directory())
+    payload = json.dumps({"genesis": chain, "address": address, "active_address": active, "files": files}).encode()
     salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
     encrypted = MAGIC + salt + nonce + _cipher(password, salt).encrypt(nonce, payload, MAGIC)
     if len(encrypted) > MAX_BACKUP:
         raise ValueError("The wallet files are too large for a single backup.")
-    # Publish the completed inode without replacing an existing destination.
-    # Keep owner-only access from the first written byte through publication.
-    destination = Path(destination)
-    with TemporaryDirectory(dir=destination.parent) as scratch:
-        private = keys.private_directory(Path(scratch) / "private")
-        staged = private / "backup"
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            if os.name == "nt":
-                import ctypes
-                import msvcrt
-                volume_flags = ctypes.c_uint32()
-                handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
-                supports_acl = ctypes.windll.kernel32.GetVolumeInformationByHandleW(
-                    handle, None, 0, None, None, ctypes.byref(volume_flags), None, 0)
-                if not supports_acl or not volume_flags.value & 0x8:  # FILE_PERSISTENT_ACLS
-                    raise PermissionError("Choose a backup destination that supports Windows file permissions.")
-            else:
-                mode = os.fstat(stream.fileno())
-                if mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
-                    raise PermissionError("The destination cannot enforce owner-only backup permissions.")
-            stream.write(encrypted)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if os.name == "nt":
-            keys.owner_acl(staged, directory=False)
-            # Windows rename on the same volume preserves the protected ACL and rejects an existing path.
-            staged.rename(destination)
-        else:
-            os.link(staged, destination)
+    keys.export_private_file(destination, encrypted)
     return address
 
 
@@ -184,7 +131,8 @@ def restore_wallet(source, directory, chain, password):
     if not isinstance(payload, dict) or payload.get("genesis") != chain:
         raise ValueError("The backup belongs to a different network.")
     files = payload.get("files")
-    if not isinstance(files, dict) or any(not _backup_name(name, chain) for name in files):
+    if not isinstance(files, dict) or any(
+            not _account_file(re.sub(r"^wallet/addresses/[0-9a-f]{40}/", "", name), chain) for name in files):
         raise ValueError("The backup contains invalid wallet paths.")
 
     def populate(stage):
@@ -200,5 +148,10 @@ def restore_wallet(source, directory, chain, password):
             keys.replace_private(path, raw)
         if open_wallet(stage) != receiving_address(payload.get("address", "")):
             raise ValueError("The backup address does not match the recovered key.")
+        accounts = WalletAccounts(stage)
+        for address in accounts.addresses():
+            accounts.account(address)
+        if "active_address" in payload:
+            accounts.select(payload["active_address"])
 
     return _install(directory, populate)

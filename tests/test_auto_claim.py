@@ -6,6 +6,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, patch
+from tk_window import close_window
 
 from vanite import cli, protocol, sdk_tx
 from vanite.bounty_market import Bounty, BountyMarket, ClaimDeferred, SearchTarget
@@ -162,15 +163,12 @@ class AutoClaimTest(unittest.TestCase):
             root = tk.Tk()
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable ({exc})")
-        def close():
-            root.update_idletasks()
-            for task in root.tk.splitlist(root.tk.call("after", "info")):
-                root.tk.call("after", "cancel", task)
-            root.destroy()
-        self.addCleanup(close)
+        self.addCleanup(close_window, root)
         root.withdraw()
         target = SearchTarget()
-        app = SimpleNamespace(search_target=target, wallet_pane=SimpleNamespace(busy="transaction"))
+        directory = self.market.directory
+        app = SimpleNamespace(directory=directory, account_directory=directory, search_target=target, wallet_pane=SimpleNamespace(busy="transaction"),
+                              auto_claim_directories=lambda: [directory] if target.auto_claim.is_set() else [])
         app.set_auto_claim = lambda enabled: target.auto_claim.set() if enabled else target.auto_claim.clear()
         market = Mock()
         market.queued_claims.return_value = [self.job.ident]
@@ -186,7 +184,7 @@ class AutoClaimTest(unittest.TestCase):
                 pane.mining_event(queued)
                 pane.mining_event(queued)
                 market.transact.assert_not_called()
-                self.assertEqual(list(pane.claim_queue), [self.job.ident])
+                self.assertEqual(list(pane.claim_queue), [(directory, self.job.ident)])
                 app.wallet_pane.busy = None
                 pane.start_queued_claim()
                 kind, value, error, success, _ = pane.replies.get(timeout=3)

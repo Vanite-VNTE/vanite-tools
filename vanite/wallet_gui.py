@@ -12,6 +12,7 @@ from .bounty_market import BountyMarket, coins
 from .desktop_ui import layout_tiles, layout_toolbar, scrollable_body, table_scrollbars
 from .ledger import parse_coins
 from .wallet_activity import account_state, activity_page, pending_transaction
+from .wallet_accounts import import_secret, read_secret
 from .wallet_files import backup_wallet, create_wallet, open_wallet, receiving_address, restore_wallet
 from .wallet_import import import_v2
 from .sdk_mining import PUBLIC_V2, PUBLIC_V3
@@ -34,6 +35,7 @@ class WalletPane(ttk.Frame):
         self.feedback = tk.StringVar(self)
         self.activity_note = tk.StringVar(self, "Load activity from your wallet RPC.")
         self.busy = None
+        self.read_generation = 0
         self.ready = False
         self.free = None
         self.head = None
@@ -42,6 +44,7 @@ class WalletPane(ttk.Frame):
         self.last_transfer = None
         self.replies = queue.Queue()
         self.cancel = threading.Event()
+        self.activity_cancel = threading.Event()
         self._layout()
         self.after(100, self._poll)
         self.after(12000, self._refresh_visible)
@@ -66,8 +69,17 @@ class WalletPane(ttk.Frame):
         receive = ttk.Frame(body, style="Panel.TFrame", padding=(14, 10))
         receive.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         receive.columnconfigure(0, weight=1)
-        ttk.Label(receive, text="Receiving address", style="Panel.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
-        address = ttk.Entry(receive, textvariable=self.address, state="readonly", style="Code.TEntry")
+        ttk.Label(receive, text="Wallet address", style="Panel.TLabel").grid(row=0, column=0, sticky="w")
+        self.address_menu = ttk.Menubutton(receive, text="Manage addresses")
+        menu = tk.Menu(self.address_menu, tearoff=False)
+        for title, action in (("New address", self.new_address), ("Import private key…", self.import_key),
+                              ("Import key file…", self.import_key_file), ("Export private key…", self.export_key)):
+            menu.add_command(label=title, command=action)
+        self.address_menu.configure(menu=menu)
+        self.address_menu.grid(row=0, column=1, columnspan=2, sticky="e")
+        self.selector = address = ttk.Combobox(receive, state="readonly", width=42, font="TkFixedFont",
+                                               postcommand=self.refresh_choices)
+        address.bind("<<ComboboxSelected>>", self.choose_address)
         self.copy_button = ttk.Button(receive, text="Copy address", command=self.copy_address)
         self.send_button = ttk.Button(receive, text="Send VNTE…", style="Go.TButton", command=self.send_dialog)
         def fit_address(event):
@@ -88,7 +100,6 @@ class WalletPane(ttk.Frame):
         for text, command in (
             ("New wallet…", self.new_wallet),
             ("Open wallet folder…", self.select_wallet),
-            ("Import private key file…", self.import_key),
             ("Import legacy v2 wallet…", self.import_legacy),
             ("Back up wallet…", self.backup),
             ("Restore backup…", self.restore),
@@ -160,9 +171,11 @@ class WalletPane(ttk.Frame):
         else:
             self.pending_actions.grid_remove()
         enabled = {
+            self.selector: self.address.get() and self.busy not in ("transaction", "files"),
+            self.address_menu: self.address.get() and self.busy not in ("transaction", "files"),
             self.copy_button: self.address.get(),
             self.address_explorer: self.address.get(),
-            self.send_button: idle and self.ready and not self.pending.get(),
+            self.send_button: self.ready and self.busy not in ("transaction", "files") and not self.pending.get(),
             self.resume_button: idle and self.ready and self.pending.get(),
             self.forget_button: idle and self.ready and self.pending.get(),
             self.transaction_button: self.last_transfer,
@@ -186,25 +199,29 @@ class WalletPane(ttk.Frame):
         if self.busy or self.cancel.is_set():
             return False
         self.busy = name
+        generation = self.read_generation
         self._controls()
 
         def run():
             try:
                 value = work()
             except Exception as exc:
-                self.replies.put((done, None, str(exc) or type(exc).__name__))
+                self.replies.put((generation, done, None, str(exc) or type(exc).__name__))
             else:
-                self.replies.put((done, value, None))
+                self.replies.put((generation, done, value, None))
 
         threading.Thread(target=run, name="wallet-" + name, daemon=True).start()
         return True
 
     def _poll(self):
         try:
-            done, value, error = self.replies.get_nowait()
+            generation, done, value, error = self.replies.get_nowait()
         except queue.Empty:
             pass
         else:
+            if generation != self.read_generation:
+                self.after(0, self._poll)
+                return
             name, self.busy = self.busy, None
             if not self.cancel.is_set():
                 if error:
@@ -230,8 +247,23 @@ class WalletPane(ttk.Frame):
     def on_show(self):
         self.refresh()
 
+    def shutdown(self):
+        self.cancel.set()
+        self.activity_cancel.set()
+
+    def _discard_reads(self):
+        if self.busy in ("balance", "activity", "addresses"):
+            self.activity_cancel.set()
+            self.read_generation += 1
+            self.busy = None
+
     def reset(self, *, same_wallet=False):
-        self.address.set("")
+        self._discard_reads()
+        if not same_wallet:
+            self.address.set("")
+            self.selector.set("")
+            self.selector.configure(values=())
+            self.feedback.set("")
         self.spendable.set("—")
         self.held.set("—")
         self.pending.set("")
@@ -245,16 +277,25 @@ class WalletPane(ttk.Frame):
         self.refresh()
 
     def _market(self):
-        return BountyMarket(self.window.network, "", self.window.directory, wallet_rpc=self.window.wallet_rpc.get())
+        return BountyMarket(self.window.network, "", self.window.account_directory, wallet_rpc=self.window.wallet_rpc.get())
 
     def refresh(self):
-        directory = self.window.directory
+        directory = self.window.account_directory
         network = self.window.network
         url = self.window.wallet_rpc.get()
+        if not self.address.get():
+            accounts = self.window.accounts
+            def loaded(result):
+                addresses, selected = result
+                self.selector.configure(values=addresses)
+                self.selector.set(selected)
+                self.address.set(selected)
+                self.refresh()
+            self._task("addresses", lambda: (accounts.addresses(), "0x" + settings.local_wallet(directory)[0]), loaded)
+            return
+        address = self.address.get()
 
         def read():
-            address, _ = settings.local_wallet(directory)
-            address = "0x" + address
             pending = pending_transaction(directory, network.chain_id)
             try:
                 node = BountyMarket(network, "", directory, wallet_rpc=url).wallet_node
@@ -296,7 +337,7 @@ class WalletPane(ttk.Frame):
             webbrowser.open(self.explorer + "/address/" + self.address.get())
 
     def send_dialog(self):
-        if not self.ready or self.busy or self.pending.get():
+        if not self.ready or self.busy in ("transaction", "files") or self.pending.get():
             return
         sender = self.address.get()
         dialog = tk.Toplevel(self)
@@ -309,13 +350,14 @@ class WalletPane(ttk.Frame):
         recipient = tk.StringVar(dialog)
         amount = tk.StringVar(dialog)
         note = tk.StringVar(dialog, "The wallet approves an SDK fee of up to 1 test VNTE.")
-        for row, title, field in ((0, "Recipient address", recipient), (2, "Amount in test VNTE", amount)):
+        ttk.Label(form, text=f"From {sender}", wraplength=390).grid(row=0, sticky="w", pady=(0, 10))
+        for row, title, field in ((1, "Recipient address", recipient), (3, "Amount in test VNTE", amount)):
             ttk.Label(form, text=title).grid(row=row, sticky="w", pady=(0, 4))
             widget = ttk.Entry(form, textvariable=field, width=48)
             widget.grid(row=row + 1, sticky="ew", pady=(0, 10))
-            if row == 0:
+            if row == 1:
                 widget.focus_set()
-        ttk.Label(form, textvariable=note, wraplength=390).grid(row=4, sticky="w", pady=(0, 8))
+        ttk.Label(form, textvariable=note, wraplength=390).grid(row=5, sticky="w", pady=(0, 8))
 
         def confirm():
             try:
@@ -328,22 +370,23 @@ class WalletPane(ttk.Frame):
                 return
             if messagebox.askokcancel(
                 "Confirm transfer",
-                f"Send {coins(atoms)} test VNTE to\n{destination}\n\n"
+                f"Send {coins(atoms)} test VNTE\nFrom {sender}\nTo {destination}\n\n"
                 f"Maximum SDK fee   1 test VNTE\nMaximum total   {coins(atoms + FEE)} test VNTE",
                 parent=dialog,
             ) and self.transact("send", destination=destination, amount=coins(atoms), expected_address=sender):
                 dialog.destroy()
 
         buttons = ttk.Frame(form)
-        buttons.grid(row=5, sticky="e")
+        buttons.grid(row=6, sticky="e")
         ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Review transfer", style="Go.TButton", command=confirm).pack(side="left")
         dialog.bind("<Escape>", lambda _: dialog.destroy())
 
     def transact(self, action, **fields):
-        if self.busy or self.window.market_wallet_busy():
+        if self.busy in ("transaction", "files") or self.window.market_wallet_busy(self.window.account_directory):
             self.feedback.set("A wallet operation is already running.")
             return False
+        self._discard_reads()
         market = self._market()
         self.feedback.set("Waiting for the selected chain. You can keep mining.")
 
@@ -372,7 +415,7 @@ class WalletPane(ttk.Frame):
 
     def load_activity(self, *, older=False):
         head = self.activity_head if older else self.head
-        if head is None:
+        if head is None or self.busy:
             return
         node = self._market().wallet_node
         address = self.address.get()
@@ -392,7 +435,8 @@ class WalletPane(ttk.Frame):
             count = len(rows)
             self.activity_note.set(f"{count} account events in blocks {end:,}–{start:,}.")
 
-        if self._task("activity", lambda: activity_page(node, address, head, cursor, self.cancel), display):
+        cancel = self.activity_cancel = threading.Event()
+        if self._task("activity", lambda: activity_page(node, address, head, cursor, cancel), display):
             self.activity_note.set("Reading activity from the selected branch…")
 
     def open_activity(self):
@@ -401,9 +445,10 @@ class WalletPane(ttk.Frame):
             webbrowser.open(self.explorer + "/" + selection[0])
 
     def _can_change_files(self):
-        if self.window.thread or self.window.waiting_solo or self.busy or self.window.market_busy():
+        if self.window.thread or self.window.waiting_solo or self.busy in ("transaction", "files") or self.window.market_busy():
             self.feedback.set("Stop mining and let the wallet and bounty actions finish first.")
             return False
+        self._discard_reads()
         return True
 
     def _new_location(self, title):
@@ -412,7 +457,7 @@ class WalletPane(ttk.Frame):
 
     def _activate(self, directory, address):
         self.window.select_wallet(directory)
-        self.feedback.set(f"Opened wallet {address}.")
+        self.feedback.set(f"Opened the wallet containing {address}.")
 
     def select_wallet(self):
         if self._can_change_files():
@@ -427,15 +472,62 @@ class WalletPane(ttk.Frame):
             if directory is not None:
                 self._task("files", lambda: create_wallet(directory), lambda address: self._activate(directory, address))
 
+    def _choose_or_add(self, get_address):
+        self._discard_reads()
+        accounts = self.window.accounts
+        def work():
+            address = get_address(accounts)
+            return address, accounts.select(address)
+        def selected(result):
+            address, directory = result
+            self.window.account_directory = directory
+            self.window.sync_mining_account()
+            self.reset()
+            note = f"Selected wallet address {address}."
+            if self.window.directory != directory:
+                note += " Current mining and bounty work stays with its original address."
+            self.feedback.set(note)
+        return self._task("files", work, selected)
+
+    def refresh_choices(self):
+        try:
+            self.selector.configure(values=self.window.accounts.addresses())
+        except (ValueError, OSError) as exc:
+            self.feedback.set(str(exc))
+
+    def choose_address(self, _=None):
+        selected = self.selector.get()
+        self.selector.set(self.address.get())
+        if selected and selected != self.address.get():
+            self._choose_or_add(lambda _: selected)
+
+    def new_address(self):
+        self._choose_or_add(lambda accounts: accounts.add())
+
     def import_key(self):
-        if self._can_change_files():
-            source = filedialog.askopenfilename(parent=self.root, title="Open a private Vanite key file",
-                                               filetypes=[("Vanite key", "*.json *.hex"), ("All files", "*")])
-            if source:
-                directory = self._new_location("Choose where to create the imported wallet")
-                if directory is not None:
-                    self._task("files", lambda: create_wallet(directory, key_file=source),
-                               lambda address: self._activate(directory, address))
+        key = simpledialog.askstring("Import private key", "Private key (64 hex digits)", show="*", parent=self.root)
+        if key is not None:
+            self._choose_or_add(lambda accounts: accounts.add(import_secret(key)))
+
+    def import_key_file(self):
+        source = filedialog.askopenfilename(parent=self.root, title="Import a Vanite private key",
+                                            filetypes=[("Vanite key", "*.hex *.json *.txt"), ("All files", "*")])
+        if source:
+            self._choose_or_add(lambda accounts: accounts.add(read_secret(source)))
+
+    def export_key(self):
+        address = self.address.get()
+        if not address or not messagebox.askokcancel("Export private key",
+                f"Export the private key for {address}?\n\nAnyone with this file can spend funds from this address.",
+                parent=self.root):
+            return
+        destination = filedialog.asksaveasfilename(parent=self.root, title="Save private key to a new file",
+                        initialfile=f"vanite-{address}.hex", defaultextension=".hex", filetypes=[("Private key", "*.hex")])
+        if destination:
+            self._discard_reads()
+            accounts = self.window.accounts
+            self._task("files", lambda: accounts.export(address, destination),
+                       lambda _: self.feedback.set(f"Private key for {address} saved to {destination}."))
 
     def import_legacy(self):
         if self._can_change_files():
@@ -464,7 +556,7 @@ class WalletPane(ttk.Frame):
         if first != repeat:
             self.feedback.set("The backup passwords differ.")
             return
-        directory, chain = self.window.directory, self.window.network.chain_id.hex()
+        directory, chain = self.window.accounts.directory, self.window.network.chain_id.hex()
         self._task("files", lambda: backup_wallet(directory, chain, path, first),
                    lambda _: self.feedback.set(f"Encrypted backup saved to {path}"))
 

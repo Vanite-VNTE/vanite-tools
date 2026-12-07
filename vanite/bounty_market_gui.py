@@ -33,7 +33,7 @@ class MarketplacePane(ttk.Frame):
         self.wallet_status = tk.StringVar(self, "")
         self.auto_claim = tk.BooleanVar(self)
         self.claim_queue = {}
-        self.claim_cancel = None
+        self.active_claim = None
         body = scrollable_body(self)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(2, weight=1)
@@ -93,8 +93,9 @@ class MarketplacePane(ttk.Frame):
         self.after(120, self._poll)
         self.after(15000, self._refresh_visible)
 
-    def market(self):
-        return BountyMarket(self.window.network, "", self.window.directory, wallet_rpc=self.window.wallet_rpc.get())
+    def market(self, directory=None):
+        directory = directory or self.window.directory
+        return BountyMarket(self.window.network, "", directory, wallet_rpc=self.window.wallet_rpc_for_account(directory))
 
     def on_show(self):
         if not self.loaded or self.last_url != self.window.wallet_rpc.get() or (self.follow_head and time.monotonic() - self.last_read >= 15):
@@ -158,17 +159,20 @@ class MarketplacePane(ttk.Frame):
 
     def shutdown(self):
         self.cancel.set()
-        if self.claim_cancel:
-            self.claim_cancel.set()
+        if self.active_claim:
+            self.active_claim[1].set()
 
     def load_auto_claims(self):
         self.auto_claim.set(self.window.search_target.auto_claim.is_set())
-        self.claim_queue.clear()
-        if self.auto_claim.get():
-            try:
-                self.claim_queue.update(dict.fromkeys(self.market().queued_claims(), 0))
-            except (ValueError, OSError) as exc:
-                self.wallet_status.set(f"Could not read queued bounty claims. {exc}")
+        queued = {}
+        try:
+            for directory in self.window.auto_claim_directories():
+                for ident in self.market(directory).queued_claims():
+                    key = (directory, ident)
+                    queued[key] = self.claim_queue.get(key, 0)
+        except (ValueError, OSError) as exc:
+            self.wallet_status.set(f"Could not read queued bounty claims. {exc}")
+        self.claim_queue = queued
 
     def toggle_auto_claim(self):
         try:
@@ -177,48 +181,54 @@ class MarketplacePane(ttk.Frame):
             self.auto_claim.set(self.window.search_target.auto_claim.is_set())
             self.wallet_status.set(f"Could not save the auto-claim setting. {exc}")
             return
-        if not self.auto_claim.get() and self.claim_cancel:
-            self.claim_cancel.set()
+        if not self.auto_claim.get() and self.active_claim and self.active_claim[0] == self.window.directory:
+            self.active_claim[1].set()
         self.load_auto_claims()
         self.activity.set("New bounty matches will be claimed automatically." if self.auto_claim.get()
                           else "Auto-claim is off. You can claim saved matches manually.")
 
     def start_queued_claim(self):
-        if (not self.claim_queue or not self.auto_claim.get() or self.cancel.is_set() or
-                "wallet" in self.busy or self.window.wallet_pane.busy in ("transaction", "files")):
+        if not self.claim_queue or self.cancel.is_set() or "wallet" in self.busy:
+            return
+        wallet_busy = self.window.wallet_pane.busy
+        if wallet_busy == "files":
             return
         now = time.monotonic()
-        ident = next((key for key, ready in self.claim_queue.items() if ready <= now), None)
-        if ident is None:
+        key = next((key for key, ready in self.claim_queue.items() if ready <= now
+                    and (wallet_busy != "transaction" or key[0] != self.window.account_directory)), None)
+        if key is None:
             return
+        directory, ident = key
         label = ident[:14] + "…"
         try:
-            market = self.market()
+            market = self.market(directory)
         except ValueError as exc:
-            self.claim_queue.pop(ident)
+            self.claim_queue.pop(key)
             self.wallet_status.set(f"Auto-claim for {label} needs attention. {exc}")
             return
-        cancel = self.claim_cancel = threading.Event()
+        cancel = threading.Event()
+        self.active_claim = (directory, cancel)
 
         def done(receipt):
-            self.claim_cancel = None
-            self.claim_queue.pop(ident, None)
+            self.active_claim = None
+            self.claim_queue.pop(key, None)
             if receipt:
-                self.wallet_status.set(f"Auto-claim confirmed. Bounty {label} paid your finder wallet.")
+                finder = receipt["state"]["finder"]
+                self.wallet_status.set(f"Auto-claim confirmed. Bounty {label} paid finder {finder[:10]}…{finder[-6:]}.")
                 self.refresh(ident=ident)
             else:
                 self.wallet_status.set(f"Match saved for {label}.")
 
         def failed(exc):
-            self.claim_cancel = None
-            if not self.auto_claim.get():
+            self.active_claim = None
+            if key not in self.claim_queue:
                 return
             if isinstance(exc, (ClaimDeferred, OSError)) or cancel.is_set():
                 delay = exc.retry_seconds if isinstance(exc, ClaimDeferred) else 15
-                self.claim_queue[ident] = time.monotonic() + delay
+                self.claim_queue[key] = time.monotonic() + delay
                 self.wallet_status.set(f"Auto-claim for {label} is queued. {exc}")
             else:
-                self.claim_queue.pop(ident, None)
+                self.claim_queue.pop(key, None)
                 self.wallet_status.set(f"Auto-claim for {label} needs attention. {exc} Your match is saved.")
 
         self.wallet_status.set(f"Claiming bounty {label} from your finder wallet…")
@@ -299,7 +309,9 @@ class MarketplacePane(ttk.Frame):
                 count = ("1 listing" if len(jobs) == 1 else f"{len(jobs)} listings") if jobs else "No bounties in this view"
             if ident and jobs:
                 count = f"Showing bounty {ident[:14]}…"
-            funds = f"Finder balance {coins(free)} test VNTE." if free is not None else "Local finder balance unavailable."
+            finder = self.address[:10] + "…" + self.address[-6:]
+            funds = (f"Finder {finder} · {coins(free)} test VNTE." if free is not None
+                     else f"Balance unavailable for finder {finder}.")
             self.summary.set(f"{count} at block {head['height']:,}. {funds}")
         if self.run_task("read", read, display):
             self.mine_only.state(["disabled"])
@@ -362,7 +374,7 @@ class MarketplacePane(ttk.Frame):
     def mining_event(self, event):
         if event["event"] == "bounty_match":
             if event.get("auto_claim") and self.auto_claim.get():
-                self.claim_queue.setdefault(event["id"], 0)
+                self.claim_queue.setdefault((self.window.directory, event["id"]), 0)
                 self.activity.set(f"Match saved for {event['id'][:14]}…. Mining continues.")
                 self.start_queued_claim()
             else:
@@ -379,7 +391,8 @@ class MarketplacePane(ttk.Frame):
                 self.activity.set(f"Mining blocks and searching the {job.kind} {job.pattern}.")
 
     def transact(self, action, **fields):
-        if "wallet" in self.busy or self.window.wallet_pane.busy == "transaction":
+        if "wallet" in self.busy or (self.window.wallet_pane.busy == "transaction"
+                                     and self.window.account_directory == self.window.directory):
             self.wallet_status.set("A wallet action is already in progress.")
             return False
         try:
@@ -411,9 +424,10 @@ class MarketplacePane(ttk.Frame):
         if job.status != "open":
             self.wallet_status.set(f"This bounty is {job.status}.")
             return
+        sender = self.address
         if messagebox.askokcancel("Claim bounty", f"Claim {coins(job.amount)} test VNTE for {job.kind} {job.pattern}?\n\n"
-                f"Finder wallet  {self.address}\nMaximum SDK fee  1 test VNTE.", parent=self):
-            self.transact("claim", ident=job.ident, approved=job)
+                f"Finder wallet  {sender}\nMaximum SDK fee  1 test VNTE.", parent=self):
+            self.transact("claim", ident=job.ident, approved=job, expected_address=sender)
 
     def recover(self):
         job = self.selected()
@@ -421,6 +435,11 @@ class MarketplacePane(ttk.Frame):
             self.transact("recover", ident=job.ident)
 
     def post(self):
+        try:
+            sender = "0x" + settings.local_wallet(self.window.directory)[0]
+        except (OSError, ValueError) as exc:
+            self.wallet_status.set(str(exc))
+            return
         dialog = tk.Toplevel(self)
         dialog.title("Post a bounty")
         dialog.transient(self.winfo_toplevel())
@@ -452,12 +471,13 @@ class MarketplacePane(ttk.Frame):
             if not messagebox.askokcancel(
                 "Confirm bounty",
                 f"Lock {amount.get().strip()} test VNTE for a {kind.get()} match of {value} "
-                f"for {count:,} blocks?\n\nYour wallet creates a fresh private request for one vanity address.\n"
+                f"for {count:,} blocks?\nFunding address  {sender}\n\nYour wallet creates a fresh private request for one vanity address.\n"
                 "Maximum opening fee  1 test VNTE.",
                 parent=dialog,
             ):
                 return
-            if self.transact("post", kind=kind.get(), pattern=value, amount=amount.get().strip(), lifetime=count):
+            if self.transact("post", kind=kind.get(), pattern=value, amount=amount.get().strip(), lifetime=count,
+                             expected_address=sender):
                 dialog.destroy()
             else:
                 message.set(self.wallet_status.get())

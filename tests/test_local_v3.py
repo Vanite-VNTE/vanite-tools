@@ -14,6 +14,7 @@ from vanite.bounty_market import Bounty, BountyMarket, SearchTarget
 from vanite.ledger import Wallet
 from vanite.mining_session import Options, run_session
 from vanite.sdk_mining import LOCAL_V3, SdkMiningNode
+from vanite.wallet_accounts import WalletAccounts
 
 
 @unittest.skipUnless(os.environ.get("VANITE_V3_INTEGRATION") == "1", "requires a disposable local v3 node")
@@ -21,8 +22,10 @@ class LocalV3Test(unittest.TestCase):
     def test_auto_claim_recovers_after_a_lost_submission_reply(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            buyer = BountyMarket(LOCAL_V3, "", root / "buyer")
-            finder = BountyMarket(LOCAL_V3, "", root / "finder")
+            accounts = WalletAccounts(root / "wallet-profile")
+            buyer = BountyMarket(LOCAL_V3, "", accounts.directory)
+            second = accounts.add()
+            finder = BountyMarket(LOCAL_V3, "", accounts.select(second))
             buyer_address = settings.local_wallet(buyer.directory)[0]
             finder_address = "0x" + settings.local_wallet(finder.directory)[0]
             node = SdkMiningNode(LOCAL_V3.default_rpc, LOCAL_V3.chain_id, buyer_address)
@@ -61,7 +64,9 @@ class LocalV3Test(unittest.TestCase):
             journal = finder.vault / ("0x" + LOCAL_V3.chain_id.hex() + ".json")
             signed = json.loads(journal.read_bytes())["pending"]
             self.assertIn(signed["wire"], node.rpc("author_pendingExtrinsics"))
-            finder = BountyMarket(LOCAL_V3, "", finder.directory)
+            accounts.select(accounts.primary())
+            self.assertFalse(list(buyer.queued_claims()))
+            finder = BountyMarket(LOCAL_V3, "", WalletAccounts(accounts.directory).account(second))
             with patch.object(Wallet, "wire", side_effect=AssertionError("signed a second time")), \
                     patch.object(Wallet, "pause", mine):
                 self.assertEqual(finder.transact("auto_claim", ident=ident)["state"]["finder"], finder_address)

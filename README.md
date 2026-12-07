@@ -6,12 +6,12 @@ Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c2
 
 In the Desktop 0.8 review build, open **Full node** and choose **Start node** to run the included v0.3.0 node. Once it confirms the public testnet genesis and catches up to peers, wallets, bounties and solo mining automatically use its loopback RPC. Pool work stays on the selected Stratum connection. **Full node → Connections…** configures the wallet and solo connections used when the bundled node is offline. For a private CPU rehearsal, set `VANITE_NETWORK=local-v3` before launching Desktop. [Desktop guide](desktop/START.md)
 
-- **Wallet** shows spendable and locked test VNTE, the receiving address, and
-  account activity from the selected chain. Review the amount, recipient, and
-  fee before sending. Resume an interrupted submission from the same wallet.
-- **Wallet files** opens and creates wallets, imports a recovered private key
-  or an older v2 wallet, and makes password-encrypted backups. Restore into a
-  new folder and compare its receiving address. Keep your working wallet and
+- **Wallet** shows the selected address’s balances, activity and pending transactions.
+  Use **Manage addresses** to create an address, import a private key from text or a file,
+  or export the selected key to a new `.hex` file. Confirm the sending address, recipient and fee before sending.
+- **Wallet files** opens and creates wallets, imports an older v2 wallet,
+  and backs up all addresses together with password encryption. Restore into a
+  new folder and verify the addresses. Keep your working wallet and
   any separately created friend-request folders private.
 - **Miner** supports solo and pooled mining on CPU and OpenCL GPU. Choose **Pool + search (TLS)** to earn shares while searching, **Pool (TLS)** or **Pool (TCP)** for ordinary pool mining, or **Solo** to mine through a node. Set the reward address or use the active wallet. In solo or pool search mode you can search for a personal or friend's prefix or
   suffix. Use **My requests** to create a public request and
@@ -20,7 +20,11 @@ In the Desktop 0.8 review build, open **Full node** and choose **Start node** to
   expired jobs by default. Use **Include closed** to view closed
   jobs or recover your key from a paid bounty. Enable **Auto-claim matches**
   to have the finder wallet sign and submit new matches while mining continues.
-  The setting defaults to off for each wallet and network. Each claim has a maximum fee of 1 test VNTE.
+  The setting defaults to off for each finder address and network. Each claim has a maximum fee of 1 test VNTE.
+
+For command-line wallet use, `vanite-wallet addresses` lists the local addresses and `vanite-wallet new-address` creates one.
+Use `vanite-wallet import-key` for a hidden prompt or `vanite-wallet import-key KEY_FILE` to import from disk.
+Use `vanite-wallet --address 0x… export-key NEW_FILE.hex` to save one raw private key. The same `--address` option selects the signer for `status`, `send` and bounty transactions. Commands default to the original address so existing scripts keep their signer.
 
 From a source installation, use `vanite-desktop`, `vanite-wallet --gui`, or
 `vanite-miner --gui`. See the [packaging instructions](desktop/BUILD.md) to build

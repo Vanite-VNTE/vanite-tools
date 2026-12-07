@@ -24,14 +24,23 @@ def output(value):
 
 
 def wallet():
+    from getpass import getpass
+    from .wallet_accounts import WalletAccounts, import_secret, read_secret, receiving_address
     parser = argparse.ArgumentParser(description="Manage a Vanite testnet wallet and vanity bounties")
     common(parser)
     parser.set_defaults(rpc=None)
     parser.add_argument("--wallet-rpc", type=wallet_origin, help="trusted wallet endpoint for reads and signed transactions")
     parser.add_argument("--gui", action="store_true", help="open the Vanite desktop wallet")
+    parser.add_argument("--address", type=receiving_address, help="use this local signer (defaults to the original address)")
     commands = parser.add_subparsers(dest="action")
     for name in ("address", "status", "resume", "list"):
         commands.add_parser(name)
+    commands.add_parser("addresses", help="list the receiving addresses in this wallet")
+    commands.add_parser("new-address", help="generate an additional receiving address")
+    commands.add_parser("import-key", help="import a private key from a file or hidden prompt").add_argument(
+        "file", nargs="?", type=Path, help="a raw hex or Vanite JSON key file")
+    commands.add_parser("export-key", help="write the selected address's raw private key to a new file").add_argument(
+        "file", type=Path)
     request = commands.add_parser("create-request", help="create a fresh offline request for one vanity address")
     request.add_argument("request_directory", type=Path, help="new private directory for the owner's request")
     patterns = request.add_mutually_exclusive_group(required=True)
@@ -65,6 +74,8 @@ def wallet():
         parser.error("--gui opens the desktop application. Use wallet commands separately.")
     if not args.gui and args.action is None:
         parser.error("choose a wallet command or use --gui")
+    if args.address and (args.gui or args.action in ("addresses", "new-address", "import-key", "create-request", "recover-receipt", "import-v2")):
+        parser.error("--address selects an existing signer for a wallet command.")
     try:
         if args.gui:
             from .desktop import launch
@@ -82,10 +93,22 @@ def wallet():
         if args.action == "import-v2":
             from .wallet_import import import_v2
             return output(import_v2(args.source, args.directory, PUBLIC_V2, args.expect_address))
+        accounts = WalletAccounts(args.directory)
+        if args.action == "addresses":
+            return output({"addresses": accounts.addresses()})
+        if args.action == "new-address":
+            return output({"address": accounts.add()})
+        if args.action == "import-key":
+            secret = read_secret(args.file) if args.file else import_secret(getpass("Private key (hidden): "))
+            return output({"address": accounts.add(secret)})
+        if args.action == "export-key":
+            address = accounts.export(args.address or accounts.primary(), args.file)
+            return output({"address": address, "file": str(args.file)})
+        directory = accounts.account(args.address) if args.address else args.directory
         if args.action == "address":
-            address, _ = settings.local_wallet(args.directory)
+            address, _ = settings.local_wallet(directory)
             return output({"address": "0x" + address})
-        market = BountyMarket(V3_NETWORK, args.rpc, args.directory, wallet_rpc=args.wallet_rpc or "")
+        market = BountyMarket(V3_NETWORK, args.rpc, directory, wallet_rpc=args.wallet_rpc or "")
         if args.action == "show":
             from .sdk_mining import rpc_hash
             ident = "0x" + rpc_hash(args.id).hex()

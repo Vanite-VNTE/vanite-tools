@@ -31,6 +31,7 @@ from .desktop_node import ManagedNode, profile
 from .desktop_ui import (ACCENT, BG, CARD, FIELD, FG, MUTED, RAIL, RAIL_ACTIVE, WARNING, NodePane,
                          layout_tiles, layout_toolbar, navigation, scrollable_body, table_scrollbars, workspace)
 from .wallet_gui import WalletPane
+from .wallet_accounts import WalletAccounts
 
 
 def save_options(path, options):
@@ -101,7 +102,9 @@ class MinerWindow:
                  start_tab="miner", remember_wallet=None, node_directory=None):
         self.root = root
         self.network = network
-        self._wallet_paths(directory)
+        self.accounts = WalletAccounts(directory)
+        self.account_directory = self.accounts.active_directory()
+        self._wallet_paths(self.account_directory)
         self.remember_wallet = remember_wallet
         home = Path.home() / ".vanite-v3" / "full-node" / profile(network)
         self.node_choice = home / "location.json" if node_directory is None else None
@@ -188,6 +191,20 @@ class MinerWindow:
         self.settings = chain / "desktop-miner.json"
         self.wallet = chain / "vanity" / "wallet"
         self.friend_receipts = chain / "friend-receipts"
+
+    def auto_claim_directories(self):
+        if self.search_target.auto_claim.is_set():
+            yield self.directory
+        if self.accounts.additional.is_dir():
+            for address in self.accounts.addresses():
+                account = self.accounts.account(address)
+                if account != self.directory and initial_options(account, self.network).auto_claim:
+                    yield account
+
+    def wallet_rpc_for_account(self, directory):
+        if directory == self.directory or self.active_wallet_url != self.saved_wallet:
+            return self.wallet_rpc.get()
+        return initial_options(directory, self.network).wallet_rpc or default_wallet_rpc(self.network)
 
     def _load_matches(self):
         self.results.delete(*self.results.get_children())
@@ -424,8 +441,11 @@ class MinerWindow:
     def market_busy(self):
         return bool(self.marketplace and self.marketplace.busy)
 
-    def market_wallet_busy(self):
-        return bool(self.marketplace and "wallet" in self.marketplace.busy)
+    def market_wallet_busy(self, directory=None):
+        if not self.marketplace or "wallet" not in self.marketplace.busy:
+            return False
+        signer = self.marketplace.active_claim[0] if self.marketplace.active_claim else self.directory
+        return directory is None or signer == directory
 
     def toggle_node(self):
         if self.full_node.running:
@@ -522,6 +542,25 @@ class MinerWindow:
             self.search_target.auto_claim.clear()
 
     def select_wallet(self, directory):
+        accounts = WalletAccounts(directory)
+        selected = accounts.active_directory()
+        self.accounts, self.account_directory = accounts, selected
+        self._use_mining_account(selected)
+        self.wallet_pane.reset()
+        if self.remember_wallet:
+            try:
+                self.remember_wallet(self.accounts.directory)
+            except OSError:
+                messagebox.showinfo("Wallet opened", "The selected wallet could not be saved as the startup wallet.",
+                                    parent=self.root)
+
+    def sync_mining_account(self):
+        if (self.directory == self.account_directory or self.closing or self.thread or self.waiting_solo or self.market_busy()
+                or (self.wallet_pane and self.wallet_pane.busy in ("transaction", "files"))):
+            return
+        self._use_mining_account(self.account_directory)
+
+    def _use_mining_account(self, directory):
         self._wallet_paths(directory)
         if self.search_target:
             self.search_target.auto_claim.clear()
@@ -531,7 +570,9 @@ class MinerWindow:
                 self.saved_solo = options.node
                 self.saved_wallet = options.wallet_rpc or default_wallet_rpc(self.network)
             else:
-                options = Options(node=self.saved_solo, wallet_rpc=self.saved_wallet, backend="cpu")
+                options = Options(node=self.saved_solo, wallet_rpc=self.saved_wallet, mode=self.mode.get(),
+                                  pool=self.pool.get(), rig=self.rig.get(), backend=self.backend.get().lower(),
+                                  device=self.device.get())
                 save_options(self.settings, options)
             self.pool_urls = self._pool_urls(options)
             if self.search_target and options.auto_claim:
@@ -552,14 +593,9 @@ class MinerWindow:
         if self.marketplace:
             self.marketplace.reset_view()
             self.marketplace.load_auto_claims()
+            if self.marketplace.winfo_ismapped():
+                self.marketplace.on_show()
         self._node_tick()
-        self.wallet_pane.reset()
-        if self.remember_wallet:
-            try:
-                self.remember_wallet(self.directory)
-            except OSError:
-                messagebox.showinfo("Wallet opened", "The selected wallet could not be saved as the startup wallet.",
-                                    parent=self.root)
 
     def node_settings(self):
         dialog = tk.Toplevel(self.root)
@@ -658,6 +694,11 @@ class MinerWindow:
             self.toggle.state(["disabled"])
             self._state("Stopping", "Finishing the current batch and saving results.")
             return
+        if self.directory != self.account_directory and not self.waiting_solo:
+            self.sync_mining_account()
+            if self.directory != self.account_directory:
+                self._state("Waiting for wallet", "The previous address is finishing a wallet or bounty action.")
+                return
         try:
             if bounty is not None and self.mode.get() not in ("solo", "search"):
                 raise ValueError("Choose Solo or Pool + search (TLS) on the Miner tab to search for a bounty.")
@@ -808,6 +849,7 @@ class MinerWindow:
             except queue.Empty:
                 break
             self._event(event)
+        self.sync_mining_account()
         self._node_tick()
         if self.closing and self.thread is None and not self.market_busy() and not (self.wallet_pane and self.wallet_pane.busy):
             if self.full_node.running:
@@ -932,7 +974,7 @@ class MinerWindow:
     def close(self):
         self.waiting_solo = False
         if self.wallet_pane:
-            self.wallet_pane.cancel.set()
+            self.wallet_pane.shutdown()
         if self.marketplace:
             self.marketplace.shutdown()
         if self.thread or self.full_node.running or self.market_busy() or (self.wallet_pane and self.wallet_pane.busy):
