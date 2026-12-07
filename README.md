@@ -4,7 +4,7 @@
 
 Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. Wallets sign on your machine. By default, `https://rpc.vanite.org` serves balances, bounty listings and signed transactions. You can send VNTE, post and claim bounties, and mine with the pool on a machine without a node. [Public RPC status](https://rpc.vanite.org/readyz)
 
-For solo mining, start the v0.3.0 node with `--chain public-v3 --no-mdns`. In **Node settings**, you can select the solo mining node and the wallet RPC independently. To use your own validating node for wallet operations, set **Wallet and bounty RPC URL** to `http://127.0.0.1:9946` or use `vanite-wallet --wallet-rpc http://127.0.0.1:9946 status`. For a private CPU rehearsal, use `--chain local-v3`, a separate data directory, and set `VANITE_NETWORK=local-v3` before launching the clients.
+In the Desktop 0.8 review build, open **Full node** and choose **Start node** to run the included v0.3.0 node. Once it confirms the public testnet genesis and catches up to peers, wallets, bounties and solo mining automatically use its loopback RPC. Pool work stays on the selected Stratum connection. **Full node → Connections…** configures the wallet and solo connections used when the bundled node is offline. For a private CPU rehearsal, set `VANITE_NETWORK=local-v3` before launching Desktop. [Desktop guide](desktop/START.md)
 
 - **Wallet** shows spendable and locked test VNTE, the receiving address, and
   account activity from the selected chain. Review the amount, recipient, and
@@ -17,7 +17,7 @@ For solo mining, start the v0.3.0 node with `--chain public-v3 --no-mdns`. In **
   suffix. Use **My requests** to create a public request and
   recover a returned receipt.
 - **Bounties** lets you browse, post, search and claim. It hides paid and
-  expired jobs by default. Use **Include paid and expired** to view closed
+  expired jobs by default. Use **Include closed** to view closed
   jobs or recover your key from a paid bounty.
 
 From a source installation, use `vanite-desktop`, `vanite-wallet --gui`, or

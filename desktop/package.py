@@ -9,11 +9,17 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tarfile
 import tomllib
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "vanite-desktop"
+NODE_ARCHIVES = {
+    "windows": "f9fd2697f7508844e09a5b25cb87280aaa4f149a007b1b642b1e32c5efcad1be",
+    "linux": "b8bcb6ce25323b4b0d66ba11db63e0ca7688592b5786d0bea982788ae29c0f37",
+}
 
 
 def _icon(logo, directory):
@@ -52,7 +58,25 @@ def _licenses(bundle):
             shutil.copyfile(source, notices / f"{name}-copyright")
 
 
-def package(worker, build, output):
+def bundle_node(archive, destination, platform_name):
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != NODE_ARCHIVES[platform_name]:
+            raise ValueError(f"Expected the official Vanite Node v0.3.0 {platform_name} x86-64 archive.")
+    windows = platform_name == "windows"
+    binary = "vanite-node.exe" if windows else "vanite-node"
+    files = (binary, "LICENSE", "THIRD-PARTY-NOTICES.txt", "LICENSES/Substrate-HEADER-GPL3.txt",
+             "LICENSES/Substrate-LICENSE-APACHE2.txt", "LICENSES/Substrate-LICENSE-GPL3.txt")
+    with (zipfile.ZipFile(archive) if windows else tarfile.open(archive, "r:gz")) as source:
+        for name in files:
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with (source.open(name) if windows else source.extractfile(name)) as inp, target.open("wb") as out:
+                shutil.copyfileobj(inp, out)
+    if not windows:
+        (destination / binary).chmod(0o755)
+
+
+def package(worker, build, output, node_archive):
     windows = sys.platform == "win32"
     if sys.platform not in ("win32", "linux") or platform.machine().lower() not in ("x86_64", "amd64"):
         raise ValueError("Build the Windows or Linux x86-64 package on its target operating system.")
@@ -88,6 +112,7 @@ def package(worker, build, output):
     shutil.copyfile(ROOT / "worker" / "vendor" / "vanity-pro" / "LICENSE", bundle / "kernel-licenses" / "LICENSE")
     _licenses(bundle)
     target = "windows" if windows else "linux"
+    bundle_node(node_archive, bundle / "node", target)
     archive = Path(shutil.make_archive(str(output / f"{EXE}-{version}-{target}-x86_64"),
                                       "zip" if windows else "gztar", root_dir=binary_output, base_dir=EXE))
     with archive.open("rb") as stream:
@@ -98,7 +123,9 @@ def package(worker, build, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", required=True, type=lambda path: Path(path).resolve())
+    parser.add_argument("--node-archive", required=True, type=lambda path: Path(path).resolve(),
+                        help="official Vanite Node v0.3.0 archive for the target platform")
     parser.add_argument("--build", default=ROOT / "build" / "desktop", type=lambda path: Path(path).resolve())
     parser.add_argument("--out", default=ROOT / "dist", type=lambda path: Path(path).resolve())
     args = parser.parse_args()
-    package(args.worker, args.build, args.out)
+    package(args.worker, args.build, args.out, args.node_archive)

@@ -7,7 +7,7 @@ from . import keys, mining, protocol, sdk_tx, settings
 
 
 class PoolSearch:
-    def __init__(self, cfg, target, market, report, executor=None):
+    def __init__(self, cfg, target, market, report, executor=None, bounty_node=None):
         vanity = cfg.get("vanity", {})
         self.output = Path(cfg["output_dir"])
         self.wallet = Path(cfg["personal_wallet"]) if cfg.get("personal_wallet") else None
@@ -22,6 +22,7 @@ class PoolSearch:
         self.bounty = self.finder = None
         self.check_at = 0
         self.executor, self.pending = executor, None
+        self.bounty_node = bounty_node
         self.renew()
 
     def renew(self):
@@ -36,8 +37,9 @@ class PoolSearch:
         self.fields = (base.hex(), tag.hex())
 
     def still_open(self, selected):
-        head = self.market.node.tip()
-        record = self.market.node.rpc("vanity_bounty", selected.ident, head["hash"])
+        node = self.bounty_node() if self.bounty_node else self.market.node
+        head = node.tip()
+        record = node.rpc("vanity_bounty", selected.ident, head["hash"])
         return selected.still_open(record, head["height"])
 
     def refresh(self, height=None):

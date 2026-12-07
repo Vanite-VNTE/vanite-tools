@@ -13,7 +13,7 @@ from .ledger import parse_coins
 
 class MarketplacePane(ttk.Frame):
     def __init__(self, parent, window):
-        super().__init__(parent, padding=(6, 4))
+        super().__init__(parent)
         self.window = window
         self.head = self.cursor = None
         self.jobs = {}
@@ -31,42 +31,56 @@ class MarketplacePane(ttk.Frame):
         self.activity = tk.StringVar(self, "")
         self.wallet_status = tk.StringVar(self, "")
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
         bar = ttk.Frame(self)
         bar.grid(sticky="ew")
+        ttk.Button(bar, text="Post bounty…", style="Go.TButton", command=self.post).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="Find by ID…", command=self.lookup).pack(side="left")
         self.refresh_button = ttk.Button(bar, text="Refresh", command=self.refresh)
-        self.refresh_button.pack(side="left")
-        self.more = ttk.Button(bar, text="Next page", command=lambda: self.refresh(more=True))
-        self.more.pack(side="left")
-        self.mine_only = ttk.Checkbutton(bar, text="My bounties", variable=self.mine, command=self.filters_changed)
-        self.mine_only.pack(side="left", padx=(6, 2))
-        self.closed_toggle = ttk.Checkbutton(bar, text="Include paid and expired", variable=self.include_closed,
+        self.refresh_button.pack(side="right")
+        filters = ttk.Frame(self)
+        filters.grid(row=1, sticky="ew", pady=(12, 5))
+        self.mine_only = ttk.Checkbutton(filters, text="My bounties", variable=self.mine, command=self.filters_changed)
+        self.mine_only.pack(side="left", padx=(0, 12))
+        self.closed_toggle = ttk.Checkbutton(filters, text="Include closed", variable=self.include_closed,
                                              command=self.filters_changed)
-        self.closed_toggle.pack(side="left", padx=(4, 2))
-        ttk.Button(bar, text="Find ID…", command=self.lookup).pack(side="left")
-        ttk.Button(bar, text="Post bounty…", command=self.post).pack(side="right")
+        self.closed_toggle.pack(side="left")
+        self.more = ttk.Button(filters, text="Next page", command=lambda: self.refresh(more=True))
+        self.more.pack(side="right")
 
         listing = ttk.Frame(self)
-        listing.grid(row=1, column=0, sticky="nsew", pady=(5, 0))
+        listing.grid(row=2, column=0, sticky="nsew")
         listing.columnconfigure(0, weight=1)
         listing.rowconfigure(0, weight=1)
-        columns = ("kind", "pattern", "amount", "refund", "status")
+        columns = ("pattern", "kind", "status", "amount", "refund")
         self.table = ttk.Treeview(listing, columns=columns, show="headings", selectmode="browse", height=4)
-        for name, title, width in zip(columns, ("Match", "Pattern", "Test coins", "Refund block", "Status"),
-                                      (62, 150, 82, 90, 76)):
+        for name, title, width in zip(columns, ("Pattern", "Match type", "Status", "VNTE reward", "Refund block"),
+                                      (140, 90, 102, 120, 110)):
             self.table.heading(name, text=title, anchor="w")
             self.table.column(name, width=width, minwidth=55, anchor="w", stretch=name in ("pattern", "status"))
         self.table.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(listing, command=self.table.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.table.configure(yscrollcommand=scroll.set)
+        self.empty = ttk.Label(self.table, style="Panel.TLabel")
         buttons = ttk.Frame(self)
-        buttons.grid(row=2, column=0, sticky="ew", pady=(5, 2))
-        for text, fn in (("Search selected", self.search), ("Stop bounty search", self.stop_search),
-                         ("Claim match…", self.claim), ("Recover key", self.recover), ("Copy ID", self.copy_id)):
-            ttk.Button(buttons, text=text, command=fn).pack(side="left")
-        for row, var in ((3, self.summary), (4, self.activity), (5, self.wallet_status)):
-            ttk.Label(self, textvariable=var, wraplength=600).grid(row=row, column=0, sticky="w")
+        buttons.grid(row=3, column=0, sticky="ew", pady=(9, 5))
+        for text, fn in (("Search selected", self.search), ("Claim match…", self.claim)):
+            ttk.Button(buttons, text=text, command=fn).pack(side="left", padx=(0, 6))
+        other = ttk.Menubutton(buttons, text="More actions")
+        menu = tk.Menu(other, tearoff=False)
+        for text, fn in (("Copy bounty ID", self.copy_id), ("Recover buyer key", self.recover),
+                         ("Stop bounty search", self.stop_search)):
+            menu.add_command(label=text, command=fn)
+        other.configure(menu=menu)
+        other.pack(side="right")
+        for row, var in ((4, self.summary), (5, self.activity), (6, self.wallet_status)):
+            line = ttk.Label(self, textvariable=var, style="Muted.TLabel", wraplength=600)
+            line.grid(row=row, column=0, sticky="ew")
+            line.bind("<Configure>", lambda event, label=line: label.configure(wraplength=max(180, event.width)))
+            var.trace_add("write", lambda *_, label=line, value=var: label.grid() if value.get() else label.grid_remove())
+            if not var.get():
+                line.grid_remove()
         self.more.state(["disabled"])
         self.after(120, self._poll)
         self.after(15000, self._refresh_visible)
@@ -90,6 +104,7 @@ class MarketplacePane(ttk.Frame):
         self.wallet_status.set("")
         self.summary.set("Open the marketplace to read on-chain bounties.")
         self.table.delete(*self.table.get_children())
+        self.empty.place_forget()
         self.more.state(["disabled"])
 
     def _refresh_visible(self):
@@ -182,15 +197,20 @@ class MarketplacePane(ttk.Frame):
             self.head, self.cursor, self.address = head, cursor, "0x" + address
             self.loaded, self.follow_head, self.last_read = True, not (more or ident), time.monotonic()
             self.table.delete(*self.table.get_children())
+            if jobs:
+                self.empty.place_forget()
+            else:
+                self.empty.configure(text="No matching bounties" if mine or include_closed or ident else "No open bounties")
+                self.empty.place(relx=0.5, rely=0.55, anchor="center")
             self.jobs = {j.ident: j for j in jobs}
             for j in jobs:
-                status = j.status.capitalize()
+                status = "Claimed" if j.status == "paid" else j.status.capitalize()
                 if j.status == "open":
                     if not j.searchable(head["height"]):
                         status = "Closing"
                     elif j.ident in matches:
                         status = "Match saved"
-                self.table.insert("", "end", iid=j.ident, values=(j.kind, j.pattern, coins(j.amount), j.refund, status))
+                self.table.insert("", "end", iid=j.ident, values=(j.pattern, j.kind, status, coins(j.amount), f"{j.refund:,}"))
             if selected and selected[0] in self.jobs:
                 self.table.selection_set(selected[0])
             elif len(jobs) == 1:

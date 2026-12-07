@@ -21,7 +21,7 @@ FEE = 100_000_000
 
 class WalletPane(ttk.Frame):
     def __init__(self, parent, window):
-        super().__init__(parent, padding=(0, 14, 0, 0))
+        super().__init__(parent)
         self.window = window
         self.explorer = "https://explorer.vanite.org" if window.network == PUBLIC_V3 else "http://127.0.0.1:8080"
         self.root = window.root
@@ -50,29 +50,31 @@ class WalletPane(ttk.Frame):
         self.rowconfigure(5, weight=1)
         balance = ttk.Frame(self)
         balance.grid(sticky="ew")
-        for column, title, value in ((0, "Spendable test VNTE", self.spendable),
-                                     (1, "Locked in bounties", self.held)):
-            balance.columnconfigure(column, weight=1, uniform="wallet-balance")
-            tile = ttk.Frame(balance, style="Panel.TFrame", padding=(16, 10))
+        for column, title, value in ((0, "Available balance · VNTE", self.spendable),
+                                     (1, "Locked in bounties · VNTE", self.held)):
+            balance.columnconfigure(column, weight=3 if column == 0 else 2, uniform="wallet-balance")
+            tile = ttk.Frame(balance, style="Panel.TFrame", padding=(14, 12))
             tile.grid(row=0, column=column, sticky="nsew", padx=(0, 8) if column == 0 else 0)
-            ttk.Label(tile, text=title, style="Panel.TLabel").pack(anchor="w")
-            ttk.Label(tile, textvariable=value, style="Balance.TLabel").pack(anchor="w")
+            tile.columnconfigure(0, weight=1)
+            ttk.Label(tile, text=title, style="Panel.TLabel").grid(row=0, column=0, sticky="w")
+            ttk.Label(tile, textvariable=value, style="Balance.TLabel" if column == 0 else "Value.TLabel").grid(
+                row=1, column=0, sticky="w")
 
-        receive = ttk.Frame(self, padding=(0, 12, 0, 0))
-        receive.grid(row=1, column=0, sticky="ew")
+        receive = ttk.Frame(self, style="Panel.TFrame", padding=(14, 10))
+        receive.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         receive.columnconfigure(0, weight=1)
-        ttk.Label(receive, text="Receiving address").grid(row=0, column=0, sticky="w")
+        ttk.Label(receive, text="Receiving address", style="Panel.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Entry(receive, textvariable=self.address, state="readonly", style="Code.TEntry").grid(
             row=1, column=0, sticky="ew", padx=(0, 8), pady=(4, 0))
         self.copy_button = ttk.Button(receive, text="Copy address", command=self.copy_address)
         self.copy_button.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(4, 0))
-        self.send_button = ttk.Button(receive, text="Send…", style="Go.TButton", command=self.send_dialog)
+        self.send_button = ttk.Button(receive, text="Send VNTE…", style="Go.TButton", command=self.send_dialog)
         self.send_button.grid(row=1, column=2, sticky="ew", pady=(4, 0))
 
         actions = ttk.Frame(self, padding=(0, 8, 0, 0))
         actions.grid(row=2, column=0, sticky="ew")
-        ttk.Button(actions, text="Refresh balance", command=self.refresh).pack(side="left", padx=(0, 8))
-        self.address_explorer = ttk.Button(actions, text="Open in explorer", command=lambda: self.open_address())
+        ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left", padx=(0, 8))
+        self.address_explorer = ttk.Button(actions, text="View address in explorer", command=self.open_address)
         self.address_explorer.pack(side="left")
         files = ttk.Menubutton(actions, text="Wallet files")
         menu = tk.Menu(files, tearoff=False)
@@ -93,7 +95,7 @@ class WalletPane(ttk.Frame):
         status.columnconfigure(0, weight=1)
         self._status_label(status, self.connection, 0)
         self._status_label(status, self.feedback, 1)
-        retry = ttk.Frame(status)
+        self.pending_actions = retry = ttk.Frame(status)
         retry.grid(row=2, column=0, sticky="ew")
         self.resume_button = ttk.Button(retry, text="Resume pending", command=lambda: self.transact("resume"))
         self.resume_button.pack(side="left", padx=(0, 6))
@@ -105,13 +107,14 @@ class WalletPane(ttk.Frame):
 
         header = ttk.Frame(self, padding=(0, 10, 0, 4))
         header.grid(row=4, column=0, sticky="ew")
-        ttk.Label(header, text="Account activity", style="Section.TLabel").pack(side="left")
-        self.recent_button = ttk.Button(header, text="Load recent", command=self.load_activity)
-        self.recent_button.pack(side="right")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="Account activity", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.recent_button = ttk.Button(header, text="Refresh activity", command=self.load_activity)
+        self.recent_button.grid(row=0, column=3)
         self.older_button = ttk.Button(header, text="Older blocks", command=lambda: self.load_activity(older=True))
-        self.older_button.pack(side="right", padx=6)
+        self.older_button.grid(row=0, column=2, padx=6)
         self.item_button = ttk.Button(header, text="Open selected", command=self.open_activity)
-        self.item_button.pack(side="right")
+        self.item_button.grid(row=0, column=1, padx=6)
 
         listing = ttk.Frame(self)
         listing.grid(row=5, column=0, sticky="nsew")
@@ -128,17 +131,29 @@ class WalletPane(ttk.Frame):
         self.table.configure(yscrollcommand=scroll.set)
         self.table.bind("<<TreeviewSelect>>", lambda _: self._controls())
         self.table.bind("<Double-1>", lambda _: self.open_activity())
-        ttk.Label(self, textvariable=self.activity_note).grid(row=6, column=0, sticky="w", pady=(5, 0))
+        self.activity_empty = ttk.Label(self.table, text="No recent account activity", style="Panel.TLabel")
+        ttk.Label(self, textvariable=self.activity_note, style="Muted.TLabel").grid(row=6, column=0, sticky="w", pady=(5, 0))
         self._controls()
 
     @staticmethod
     def _status_label(parent, variable, row):
-        label = ttk.Label(parent, textvariable=variable, justify="left")
+        label = ttk.Label(parent, textvariable=variable, style="Muted.TLabel", justify="left")
         label.grid(row=row, column=0, sticky="ew", pady=(3, 1))
         label.bind("<Configure>", lambda event: label.configure(wraplength=max(180, event.width)))
+        def show(*_):
+            if variable.get():
+                label.grid()
+            else:
+                label.grid_remove()
+        variable.trace_add("write", show)
+        show()
 
     def _controls(self):
         idle = not (self.busy or self.cancel.is_set())
+        if self.pending.get() or self.last_transfer:
+            self.pending_actions.grid()
+        else:
+            self.pending_actions.grid_remove()
         enabled = {
             self.copy_button: self.address.get(),
             self.address_explorer: self.address.get(),
@@ -152,6 +167,15 @@ class WalletPane(ttk.Frame):
         }
         for button, active in enabled.items():
             button.state(["!disabled"] if active else ["disabled"])
+        for button, visible in ((self.older_button, self.cursor is not None), (self.item_button, self.table.selection())):
+            if visible:
+                button.grid()
+            else:
+                button.grid_remove()
+        if self.activity_head and not self.table.get_children():
+            self.activity_empty.place(relx=0.5, rely=0.55, anchor="center")
+        else:
+            self.activity_empty.place_forget()
 
     def _task(self, name, work, done):
         if self.busy or self.cancel.is_set():
@@ -201,12 +225,15 @@ class WalletPane(ttk.Frame):
     def on_show(self):
         self.refresh()
 
-    def reset(self):
+    def reset(self, *, same_wallet=False):
         self.address.set("")
         self.spendable.set("—")
         self.held.set("—")
         self.pending.set("")
-        self.head = self.activity_head = self.cursor = self.last_transfer = self.free = None
+        self.head = self.activity_head = self.cursor = self.free = None
+        if not same_wallet:
+            self.last_transfer = None
+        self.connection.set("Reading the wallet from the selected connection…")
         self.ready = False
         self.table.delete(*self.table.get_children())
         self.activity_note.set("Load activity from your selected node.")
@@ -248,6 +275,8 @@ class WalletPane(ttk.Frame):
             self.held.set(coins(balance["held"]))
             state = "Connected" if self.ready else "Node syncing"
             self.connection.set(f"{state} · Block {self.head['height']:,} · {health['peers']} peers")
+            if self.ready and self.activity_head is None and self.winfo_ismapped():
+                self.load_activity()
 
         self._task("balance", read, display)
 
@@ -367,7 +396,7 @@ class WalletPane(ttk.Frame):
             webbrowser.open(self.explorer + "/" + selection[0])
 
     def _can_change_files(self):
-        if self.window.thread or self.busy or self.window.market_busy():
+        if self.window.thread or self.window.waiting_solo or self.busy or self.window.market_busy():
             self.feedback.set("Stop mining and let the wallet and bounty actions finish first.")
             return False
         return True

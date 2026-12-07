@@ -121,7 +121,7 @@ def opencl_devices(worker):
     return devices
 
 
-def run_session(network, directory, options, stop, report, search_target=None):
+def run_session(network, directory, options, stop, report, search_target=None, *, bounty_node=None):
     options = options.checked()
     url = options.node or network.default_rpc
     if options.mode == "solo":
@@ -171,7 +171,7 @@ def run_session(network, directory, options, stop, report, search_target=None):
     market = BountyMarket(network, listing, directory, wallet_rpc=options.wallet_rpc) if search_target else None
     if options.mode == "search":
         return stratum.run(cfg, options.pool, options.rig, stop, report, custom=True,
-                           search_target=search_target, bounty_market=market)
+                           search_target=search_target, bounty_market=market, bounty_node=bounty_node)
     report({"event": "connected", "node": url, "recipient": cfg["recipient"]})
     return mining.run(cfg, stop_event=stop, logger=report, search_target=search_target,
                       bounty_market=market)

@@ -289,7 +289,7 @@ def mine(session, name, cfg, stats, report, search=None):
             report({"event": "mining_batch", **stats})
 
 
-def run(cfg, url, rig, stop, report, *, custom=False, search_target=None, bounty_market=None):
+def run(cfg, url, rig, stop, report, *, custom=False, search_target=None, bounty_market=None, bounty_node=None):
     name = "0x" + cfg["recipient"] + ("." + rig if rig else "")
     output = Path(cfg["output_dir"])
     output.mkdir(parents=True, exist_ok=True)
@@ -303,9 +303,9 @@ def run(cfg, url, rig, stop, report, *, custom=False, search_target=None, bounty
             locks.enter_context(mining.output_lock(spool))
         from .pool_search import PoolSearch
         executor = None
-        if custom and bounty_market and isinstance(bounty_market.node, PublicWalletNode):
+        if custom and bounty_market and (bounty_node or isinstance(bounty_market.node, PublicWalletNode)):
             executor = locks.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="bounty-status"))
-        search = PoolSearch(cfg, search_target, bounty_market, report, executor) if custom else None
+        search = PoolSearch(cfg, search_target, bounty_market, report, executor, bounty_node) if custom else None
         while not stop.is_set():
             try:
                 if search:
