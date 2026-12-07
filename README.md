@@ -4,7 +4,7 @@
 
 Desktop and the CLI use `~/.vanite-v3` and pin the public v3 genesis `0x0d07c2c24eba3c6adebcfa2145a63edcf60dc0a573f5483560eeedcfacfe49d1`. Wallets sign on your machine. By default, `https://rpc.vanite.org` serves balances, bounty listings and signed transactions. You can send VNTE, post and claim bounties, and mine with the pool on a machine without a node. [Public RPC status](https://rpc.vanite.org/readyz)
 
-In the Desktop 0.8 review build, open **Full node** and choose **Start node** to run the included v0.3.0 node. Once it confirms the public testnet genesis and catches up to peers, wallets, bounties and solo mining automatically use its loopback RPC. Pool work stays on the selected Stratum connection. **Full node → Connections…** configures the wallet and solo connections used when the bundled node is offline. For a private CPU rehearsal, set `VANITE_NETWORK=local-v3` before launching Desktop. [Desktop guide](desktop/START.md)
+In Vanite Desktop 0.8.0, open **Full node** and choose **Start node** to run the included v0.3.0 node. Once it confirms the public testnet genesis and catches up to peers, wallets, bounties and solo mining automatically use its loopback RPC. Pool work stays on the selected Stratum connection. **Full node → Connections…** configures the wallet and solo connections used when the bundled node is offline. For a private CPU rehearsal, set `VANITE_NETWORK=local-v3` before launching Desktop. [Desktop guide](desktop/START.md) · [Windows and Linux downloads](https://github.com/Vanite-VNTE/vanite-tools/releases/tag/v0.8.0)
 
 - **Wallet** shows the selected address’s balances, activity and pending transactions.
   Use **Manage addresses** to create an address, import a private key from text or a file,
