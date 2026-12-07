@@ -1,5 +1,5 @@
 """Read SDK bounty listings and use the participant wallet for local finder and buyer actions."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import blake2b
 import json
 from pathlib import Path
@@ -11,7 +11,8 @@ from . import protocol as ref
 from . import settings, transport
 from .ownership import FileLease
 from .public_rpc import PAGE, STORAGE_PREFIX, PublicWalletNode, wallet_connection
-from .sdk_mining import SdkMiningNode, rpc_hash
+from .sdk_mining import ChainNotReady, SdkMiningNode, rpc_hash
+from . import sdk_tx
 from .sdk_tx import local_sign as desktop_sign
 
 @dataclass(frozen=True)
@@ -59,9 +60,12 @@ def coins(atoms):
 
 class SearchTarget:
     """The Tk thread selects jobs. Only the mining thread uses their blinded search streams."""
-    def __init__(self):
+    def __init__(self, *, auto_claim=False):
         self.lock = threading.Lock()
         self.job = None
+        self.auto_claim = threading.Event()
+        if auto_claim:
+            self.auto_claim.set()
 
     def select(self, job):
         with self.lock:
@@ -75,6 +79,14 @@ class SearchTarget:
         with self.lock:
             if self.job == job:
                 self.job = None
+
+
+class ClaimDeferred(ValueError):
+    """An automatic claim can retry with its existing authorization."""
+
+    def __init__(self, message, *, retry_seconds=15):
+        super().__init__(message)
+        self.retry_seconds = retry_seconds
 
 
 class BountyMarket:
@@ -123,16 +135,32 @@ class BountyMarket:
     def match_file(self, ident):
         return self.vault / ("match-" + rpc_hash(ident).hex() + ".json")
 
-    def save_match(self, job, offset, address, preheader, counter):
+    def save_match(self, job, offset, address, preheader, counter, *, auto_claim=False):
         # The scalar stays in the owner's wallet tree, out of personal vanity receipts.
         settings.local_wallet(self.directory)
         self.vault.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.match_file(job.ident)
         with FileLease(path, wait=3):
-            if not path.exists():
-                from .mining import _atomic_json
-                _atomic_json(path, {"offset": f"{offset:064x}", "address": address,
-                                    "preheader": preheader.hex(), "counter": counter})
+            if path.exists():
+                return False
+            from .mining import _atomic_json
+            match = {"offset": f"{offset:064x}", "address": address,
+                     "preheader": preheader.hex(), "counter": counter}
+            if auto_claim:
+                match["auto_claim"] = asdict(job)
+            _atomic_json(path, match)
+            return auto_claim
+
+    def queued_claims(self):
+        for path in sorted(self.vault.glob("match-*.json")):
+            if not re.fullmatch(r"match-[0-9a-f]{64}", path.stem):
+                continue
+            try:
+                match = json.loads(path.read_bytes())
+            except (FileNotFoundError, ValueError):
+                continue
+            if isinstance(match, dict) and isinstance(match.get("auto_claim"), dict):
+                yield "0x" + path.stem[6:]
 
     def local_ids(self, *, matches_only=False, buyers_only=False):
         ids = set() if buyers_only else {"0x" + p.stem[6:] for p in self.vault.glob("match-*.json")}
@@ -146,7 +174,12 @@ class BountyMarket:
     def transact(self, action, *, ident=None, cancel=None, **fields):
         from .ledger import Wallet, WalletContext, parse_coins
         node = self.wallet_node
-        node.ready()
+        try:
+            node.ready()
+        except ChainNotReady as exc:
+            if action == "auto_claim":
+                raise ClaimDeferred(str(exc), retry_seconds=1) from exc
+            raise
         genesis = "0x" + node.chain_id.hex()
         version = node.rpc("state_getRuntimeVersion", node.tip()["hash"])
         if (version.get("specName"), version.get("specVersion"), version.get("transactionVersion")) != ("vanite-testnet-v3", 3, 3):
@@ -165,7 +198,11 @@ class BountyMarket:
         public = isinstance(node, PublicWalletNode)
         context = WalletContext(self.vault, wallet_rpc, node.tip, desktop_sign, cancel=cancel,
                                 inclusion=node.inclusion if public else None, is_pending=node.pending if public else None)
-        with FileLease(self.vault / "transactions", busy_message="Another wallet action is already running."):
+        try:
+            lease = FileLease(self.vault / "transactions", busy_message="Another wallet action is already running.")
+        except ValueError as exc:
+            raise ClaimDeferred(str(exc)) from exc
+        with lease:
             local_key = transport.decode(key_file.read_bytes())["private_key"]
             wallet = Wallet(genesis, context=context, participant_key=local_key)
             if wallet.account("participant")["address"] != "0x" + address:
@@ -191,9 +228,13 @@ class BountyMarket:
                 return wallet.show(wallet.ident(ident))
             if action == "recover":
                 return wallet.recover(wallet.ident(ident))
-            if pending and action == "claim" and pending.get("claim") == ident:
-                wallet.include_remote(pending["wire"], ident)
-                return self._paid_receipt(wallet.show(ident), address)
+            if action in ("claim", "auto_claim"):
+                ident = wallet.ident(ident)
+                if pending and pending.get("claim") != ident:
+                    raise ClaimDeferred("Finish the pending wallet transaction or use Resume pending in Wallet.")
+                if action == "auto_claim":
+                    return self._auto_claim(wallet, ident, address, pending, cancel)
+                return self._claim(wallet, ident, address, pending, fields.get("approved"))
             if pending:
                 raise ValueError("Use Resume transaction before starting another wallet action.")
             if action == "send":
@@ -203,21 +244,68 @@ class BountyMarket:
                                    fields["lifetime"], allow_short_lifetime=fields.get("allow_short_lifetime", False))
             if action == "refund":
                 return wallet.refund(wallet.ident(ident))
-            if action != "claim":
-                raise ValueError("Unknown marketplace action.")
-            ident = wallet.ident(ident)
-            record = wallet.record(ident, node.tip())
-            if record["state"]["status"] == "paid":
-                return self._paid_receipt(wallet.show(ident), address)
-            if record["state"]["status"] == "expired":
-                raise ValueError("The bounty expired and its reward was refunded.")
-            approved = fields.get("approved")
+            raise ValueError("Unknown marketplace action.")
+
+    def _claim(self, wallet, ident, address, pending, approved, *, resume_only=False, before_submit=None):
+        def verify_terms(record):
             if approved is not None and Bounty.from_record(ident, record) != approved:
                 raise ValueError("The validating node reports different bounty terms. Review them before claiming.")
-            match = self.match_file(ident)
-            if not match.is_file():
-                raise ValueError("Search this bounty to save a finder-bound match first.")
-            return self._paid_receipt(wallet.claim(ident, json.loads(match.read_bytes())), address)
+
+        if pending:
+            sender, _, _, tag, body = sdk_tx.decode(pending["wire"])
+            if sender.hex() != address or tag != 2 or body[:32] != rpc_hash(ident):
+                raise ValueError("The pending transaction does not match this finder and bounty.")
+            wallet.include_remote(pending["wire"], ident, verify_terms=verify_terms)
+            return self._paid_receipt(wallet.show(ident), address)
+        record = wallet.record(ident, self.wallet_node.tip())
+        if record["state"]["status"] == "paid":
+            return self._paid_receipt(wallet.show(ident), address)
+        if record["state"]["status"] == "expired":
+            raise ValueError("The bounty expired and its reward was refunded.")
+        verify_terms(record)
+        if resume_only:
+            raise ValueError("The previous automatic claim was interrupted. Review the saved match before signing again.")
+        match = self.match_file(ident)
+        if not match.is_file():
+            raise ValueError("Search this bounty to save a finder-bound match first.")
+        receipt = wallet.claim(ident, json.loads(match.read_bytes()), before_submit=before_submit,
+                               verify_terms=verify_terms)
+        return self._paid_receipt(receipt, address)
+
+    def _auto_claim(self, wallet, ident, address, pending, cancel):
+        from .mining import _atomic_json
+        path = self.match_file(ident)
+        try:
+            match = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        if "auto_claim" not in match:
+            return None
+        approved = Bounty(**match["auto_claim"])
+        # After an interruption we may confirm payment or resume the exact signed
+        # transaction. Creating another signature requires the manual claim action.
+        resume_only = match.get("auto_claim_started", False)
+
+        def record_attempt():
+            match["auto_claim_started"] = True
+            _atomic_json(path, match)
+
+        def finish():
+            del match["auto_claim"]
+            match.pop("auto_claim_started", None)
+            _atomic_json(path, match)
+
+        try:
+            receipt = self._claim(wallet, ident, address, pending, approved, resume_only=resume_only,
+                                  before_submit=record_attempt)
+        except ChainNotReady as exc:
+            raise ClaimDeferred(str(exc), retry_seconds=1) from exc
+        except ValueError:
+            if not (cancel and cancel.is_set()):
+                finish()
+            raise
+        finish()
+        return receipt
 
     @staticmethod
     def _paid_receipt(receipt, address):

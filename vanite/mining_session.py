@@ -51,15 +51,17 @@ class Options:
     pool: str = ""
     rig: str = ""
     wallet_rpc: str = ""
+    auto_claim: bool = False
 
     @property
     def mask(self):
         return self.prefix.rjust(40, "?") if self.match_kind == "suffix" else self.prefix
 
     def checked(self):
-        if type(self.personal_search) is not bool or not all(isinstance(value, str) for value in (
-                self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request, self.match_kind,
-                self.mode, self.pool, self.rig, self.wallet_rpc)):
+        text_fields = (self.prefix, self.node, self.backend, self.device, self.recipient, self.public_request,
+                       self.match_kind, self.mode, self.pool, self.rig, self.wallet_rpc)
+        if (type(self.personal_search) is not bool or type(self.auto_claim) is not bool
+                or not all(isinstance(value, str) for value in text_fields)):
             raise ValueError("Invalid miner settings")
         if self.mode not in ("solo", *stratum.ENDPOINTS):
             raise ValueError("Choose Solo, Pool (TCP), Pool (TLS), or Pool + search (TLS).")
@@ -95,7 +97,8 @@ class Options:
             raise ValueError("Pool payouts require a nonzero receiving address.")
         request = str(Path(self.public_request).expanduser().resolve()) if self.public_request else ""
         return Options(prefix, node, backend, device, recipient, self.personal_search, request, self.match_kind,
-                       self.mode, pool, rig, wallet_origin(self.wallet_rpc.strip()) if self.wallet_rpc.strip() else "")
+                       self.mode, pool, rig, wallet_origin(self.wallet_rpc.strip()) if self.wallet_rpc.strip() else "",
+                       self.auto_claim)
 
 
 def gpu_work_sizes(device, prefix):

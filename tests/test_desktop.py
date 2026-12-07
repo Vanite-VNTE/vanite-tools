@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from vanite import keys, protocol
-from vanite.bounty_market import Bounty
+from vanite.bounty_market import Bounty, SearchTarget
 from vanite.mining_session import Options
 from vanite.sdk_mining import LOCAL_V3
 from vanite.wallet_activity import pending_transaction
@@ -215,7 +215,7 @@ class DesktopWalletTest(unittest.TestCase):
             self.assertFalse(pane.busy)
 
         try:
-            app = SimpleNamespace(node=tk.StringVar(root, LOCAL_V3.default_rpc),
+            app = SimpleNamespace(search_target=SearchTarget(), node=tk.StringVar(root, LOCAL_V3.default_rpc),
                                   wallet_rpc=tk.StringVar(root, LOCAL_V3.default_rpc), network=LOCAL_V3)
             pane = MarketplacePane(root, app)
             with patch.object(pane, "market", return_value=market), \

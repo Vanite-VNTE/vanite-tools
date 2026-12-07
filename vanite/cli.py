@@ -5,7 +5,7 @@ from pathlib import Path
 import threading
 
 from . import settings
-from .bounty_market import BountyMarket, SearchTarget
+from .bounty_market import BountyMarket, ClaimDeferred, SearchTarget
 from .ledger import MIN_SEARCH_BLOCKS
 from .sdk_mining import V3_NETWORK, PUBLIC_V2
 from .transport import public_origin
@@ -108,6 +108,41 @@ def wallet():
         parser.exit(1, f"{exc}\n")
 
 
+def _mine_with_auto_claim(mine, report, market, ident, queued, stop):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def claim():
+        while not stop.is_set():
+            try:
+                receipt = market.transact("auto_claim", ident=ident, cancel=stop)
+            except (ClaimDeferred, OSError) as exc:
+                report({"event": "auto_claim_queued", "id": ident, "reason": str(exc)})
+                stop.wait(exc.retry_seconds if isinstance(exc, ClaimDeferred) else 15)
+            except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+                report({"event": "auto_claim_paused", "id": ident, "reason": str(exc)})
+                return
+            else:
+                if receipt:
+                    report({"event": "auto_claim_paid", "id": ident, "finder": receipt["state"]["finder"]})
+                return
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bounty-claim") as executor:
+        task = executor.submit(claim) if queued else None
+
+        def on_event(event):
+            nonlocal task
+            report(event)
+            if event["event"] == "bounty_match" and event.get("auto_claim") and event["id"] == ident and task is None:
+                task = executor.submit(claim)
+
+        try:
+            return mine(on_event)
+        finally:
+            stop.set()
+            if task:
+                task.result()
+
+
 def miner():
     from .mining_session import Options, connection_arguments, connection_overrides, run_session
     parser = argparse.ArgumentParser(description="Mine Vanite blocks and optionally search for an address")
@@ -117,10 +152,14 @@ def miner():
     connection_arguments(parser)
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--bounty", help="search for this bounty while mining")
+    parser.add_argument("--auto-claim", action="store_true",
+                        help="automatically claim the selected bounty when found, with a maximum fee of 1 VNTE")
     search.add_argument("--prefix", help="vanity prefix to search for while mining")
     search.add_argument("--suffix", help="vanity suffix to search for while mining")
     parser.add_argument("--public-request", metavar="FILE", help="use a friend's public request with a prefix or suffix")
     args = parser.parse_args()
+    if args.auto_claim and not args.bounty:
+        parser.error("--auto-claim requires --bounty ID.")
     pattern = args.suffix if args.suffix is not None else args.prefix
     kind = "suffix" if args.suffix is not None else "prefix"
     if args.public_request is not None and not args.public_request.strip():
@@ -136,6 +175,8 @@ def miner():
             from .miner_gui import launch
             if args.bounty:
                 overrides["mode"] = mode or "solo"
+                if args.auto_claim:
+                    overrides["auto_claim"] = True
             if pattern is not None:
                 overrides.update(prefix=pattern, match_kind=kind, mode=mode or "solo")
             if pattern is not None or args.bounty is not None:
@@ -145,18 +186,30 @@ def miner():
                 overrides.update(public_request=args.public_request, personal_search=True, mode=mode or "solo")
             return launch(None, args.directory, args.rpc, overrides=overrides, bounty_id=args.bounty)
         url = args.rpc or V3_NETWORK.default_rpc
-        target = SearchTarget()
+        target = SearchTarget(auto_claim=args.auto_claim)
+        queued = False
         if args.bounty is not None:
+            from .sdk_mining import rpc_hash
+            ident = "0x" + rpc_hash(args.bounty).hex()
             market = BountyMarket(V3_NETWORK, url if mode != "search" else "", args.directory,
                                   wallet_rpc=args.wallet_rpc or "")
-            target.select(market.searchable_listing(args.bounty))
+            queued = args.auto_claim and ident in market.queued_claims()
+            if not queued:
+                target.select(market.searchable_listing(ident))
         if args.rig and not mode:
             parser.error("--rig needs a pool mode or --pool.")
         options = Options(pattern or "", url, args.backend or "cpu", args.device or "0",
                           args.recipient or "", bool(pattern), args.public_request or "", kind,
-                          mode or "solo", overrides.get("pool", ""), args.rig or "", args.wallet_rpc or "")
-        run_session(V3_NETWORK, args.directory, options, threading.Event(),
-                    lambda event: print(json.dumps(event), flush=True), target)
+                          mode or "solo", overrides.get("pool", ""), args.rig or "", args.wallet_rpc or "",
+                          auto_claim=args.auto_claim)
+        stop = threading.Event()
+        def mine(report):
+            return run_session(V3_NETWORK, args.directory, options, stop, report, target)
+        def report(event):
+            print(json.dumps(event), flush=True)
+        if args.auto_claim:
+            return _mine_with_auto_claim(mine, report, market, ident, queued, stop)
+        return mine(report)
     except KeyboardInterrupt:
         return
     except (ValueError, KeyError, OSError, RuntimeError) as exc:

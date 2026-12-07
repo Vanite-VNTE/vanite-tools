@@ -139,6 +139,8 @@ class MinerWindow:
             options = Options(node=network.default_rpc if isinstance(network, SdkNetwork) else "", personal_search=False)
             note = "Saved settings could not be read. Check the fields before starting."
         options = replace(options, **(overrides or {}), node=options.node if url is None else url).checked()
+        if self.search_target and options.auto_claim:
+            self.search_target.auto_claim.set()
         if options.mode != "solo":
             note = f"Ready to mine to {options.pool}."
         if bounty_id is not None:
@@ -511,8 +513,18 @@ class MinerWindow:
                 self._state("Waiting for node", "Solo mining will start when the local node is synced.")
                 self._controls()
 
+    def set_auto_claim(self, enabled):
+        options = initial_options(self.directory, self.network)
+        save_options(self.settings, replace(options, auto_claim=enabled))
+        if enabled:
+            self.search_target.auto_claim.set()
+        else:
+            self.search_target.auto_claim.clear()
+
     def select_wallet(self, directory):
         self._wallet_paths(directory)
+        if self.search_target:
+            self.search_target.auto_claim.clear()
         try:
             if self.settings.is_file():
                 options = initial_options(self.directory, self.network)
@@ -522,6 +534,8 @@ class MinerWindow:
                 options = Options(node=self.saved_solo, wallet_rpc=self.saved_wallet, backend="cpu")
                 save_options(self.settings, options)
             self.pool_urls = self._pool_urls(options)
+            if self.search_target and options.auto_claim:
+                self.search_target.auto_claim.set()
             self.mode.set(options.mode)
             self.last_mode = options.mode
             self.pool.set(self.pool_urls.get(options.mode, ""))
@@ -537,6 +551,7 @@ class MinerWindow:
         self._load_matches()
         if self.marketplace:
             self.marketplace.reset_view()
+            self.marketplace.load_auto_claims()
         self._node_tick()
         self.wallet_pane.reset()
         if self.remember_wallet:
@@ -649,7 +664,8 @@ class MinerWindow:
             options = Options(self.prefix.get(), self.saved_solo, self.backend.get(),
                               self.device.get(), self.recipient.get(), self.personal_search.get(),
                               self.public_request.get(), self.match_kind.get(), self.mode.get(),
-                              self.pool.get(), self.rig.get(), self.saved_wallet).checked()
+                              self.pool.get(), self.rig.get(), self.saved_wallet,
+                              auto_claim=bool(self.search_target and self.search_target.auto_claim.is_set())).checked()
             save_options(self.settings, options)
         except (OSError, ValueError) as exc:
             self._state("Check settings", str(exc), True)

@@ -36,12 +36,17 @@ def wallet_connection(network, url=""):
 
 
 class PublicWalletNode(SdkMiningNode):
+    # The gateway can be catching up to a reorg or limiting requests.
+    retryable_rpc_codes = (-32001, -32005)
+
     def rpc(self, method, *params):
         if method == "author_pendingExtrinsics":
             raise ValueError("Look up the signed transaction by its hash.")
         try:
             result = super().rpc(method, *params)
-        except (ValueError, OSError) as exc:
+        except OSError as exc:
+            raise ConnectionError(f"Wallet RPC at {self.url}: {exc}") from exc
+        except ValueError as exc:
             raise ValueError(f"Wallet RPC at {self.url}: {exc}") from exc
         if method == "author_submitExtrinsic":
             expected = "0x" + sdk_tx.digest(bytes.fromhex(params[0][2:])).hex()

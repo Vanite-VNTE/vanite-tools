@@ -18,6 +18,62 @@ from vanite.sdk_mining import LOCAL_V3, SdkMiningNode
 
 @unittest.skipUnless(os.environ.get("VANITE_V3_INTEGRATION") == "1", "requires a disposable local v3 node")
 class LocalV3Test(unittest.TestCase):
+    def test_auto_claim_recovers_after_a_lost_submission_reply(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            buyer = BountyMarket(LOCAL_V3, "", root / "buyer")
+            finder = BountyMarket(LOCAL_V3, "", root / "finder")
+            buyer_address = settings.local_wallet(buyer.directory)[0]
+            finder_address = "0x" + settings.local_wallet(finder.directory)[0]
+            node = SdkMiningNode(LOCAL_V3.default_rpc, LOCAL_V3.chain_id, buyer_address)
+
+            def mine(*_):
+                template = node.template(None, time.time_ns())
+                header = template.header()
+                counter = next(i for i in range(10000) if int.from_bytes(protocol.candidate(header, i)[3], "big") <= header.target)
+                self.assertTrue(node.submit(replace(template, counter=counter)))
+
+            mine()
+            with patch.object(Wallet, "pause", mine):
+                buyer.transact("send", destination=finder_address, amount="2")
+                opened = buyer.transact("post", kind="prefix", pattern="a", amount="3", lifetime=128)
+            ident = opened["id"]
+            target = SearchTarget(auto_claim=True)
+            target.select(finder.searchable_listing(ident))
+            stop = threading.Event()
+            timeout = threading.Timer(45, stop.set)
+            timeout.start()
+            def on_event(event):
+                if event["event"] == "bounty_match":
+                    self.assertTrue(event["auto_claim"])
+                    stop.set()
+            try:
+                run_session(LOCAL_V3, finder.directory, Options(backend="cpu", recipient=buyer_address), stop, on_event, target)
+            finally:
+                timeout.cancel()
+            self.assertEqual(list(finder.queued_claims()), [ident])
+            mine()
+            mine()
+            before = node.rpc("vanity_account", finder_address, None)
+            with patch.object(Wallet, "pause", side_effect=ConnectionResetError("lost connection")), \
+                    self.assertRaises(ConnectionResetError):
+                finder.transact("auto_claim", ident=ident)
+            journal = finder.vault / ("0x" + LOCAL_V3.chain_id.hex() + ".json")
+            signed = json.loads(journal.read_bytes())["pending"]
+            self.assertIn(signed["wire"], node.rpc("author_pendingExtrinsics"))
+            finder = BountyMarket(LOCAL_V3, "", finder.directory)
+            with patch.object(Wallet, "wire", side_effect=AssertionError("signed a second time")), \
+                    patch.object(Wallet, "pause", mine):
+                self.assertEqual(finder.transact("auto_claim", ident=ident)["state"]["finder"], finder_address)
+                self.assertIsNone(finder.transact("auto_claim", ident=ident))
+            after = node.rpc("vanity_account", finder_address, None)
+            self.assertEqual(after["nonce"], before["nonce"] + 1)
+            fee = before["free"] + opened["amount"] - after["free"]
+            self.assertTrue(0 < fee <= 100_000_000)
+            self.assertNotIn("pending", json.loads(journal.read_bytes()))
+            self.assertEqual(list(finder.queued_claims()), [])
+            self.assertTrue(finder.match_file(ident).is_file())
+
     def test_signed_payment_bounty_claim_and_archived_recovery(self):
         with TemporaryDirectory() as temp:
             buyer = BountyMarket(LOCAL_V3, "https://unused.invalid", Path(temp) / "buyer")

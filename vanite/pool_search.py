@@ -74,9 +74,11 @@ class PoolSearch:
 
     def deliver(self, job, witness, offset):
         if self.bounty:
-            self.market.save_match(self.bounty, offset, witness["address"], job.preheader, witness["counter"])
+            queued = self.market.save_match(self.bounty, offset, witness["address"], job.preheader,
+                                            witness["counter"], auto_claim=self.target.auto_claim.is_set())
             self.target.finish(self.bounty)
-            self.report({"event": "bounty_match", "id": self.bounty.ident, "address": witness["address"]})
+            self.report({"event": "bounty_match", "id": self.bounty.ident, "address": witness["address"],
+                         "auto_claim": queued})
             self.bounty = None
         else:
             saved = mining._save_receipt(self.output, self.personal, job, self.mask, witness, offset)

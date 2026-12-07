@@ -435,9 +435,11 @@ def _run_locked(config, *, stop_event=None, max_batches=None, max_blocks=None, w
                 if active_bounty and offsets:
                     for witness, offset in zip(batch["witnesses"], offsets, strict=True):
                         if offset:
-                            bounty_market.save_match(active_bounty, offset, witness["address"], template.preheader, witness["counter"])
+                            queued = bounty_market.save_match(active_bounty, offset, witness["address"], template.preheader,
+                                                              witness["counter"], auto_claim=search_target.auto_claim.is_set())
                             search_target.finish(active_bounty)
-                            logger({"event": "bounty_match", "id": active_bounty.ident, "address": witness["address"]})
+                            logger({"event": "bounty_match", "id": active_bounty.ident, "address": witness["address"],
+                                    "auto_claim": queued})
                             break
                 elif offsets:
                     for witness, offset in zip(batch["witnesses"], offsets, strict=True):

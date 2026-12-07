@@ -116,6 +116,8 @@ def request(url, path, data, *, timeout=8, max_response=MAX_RESPONSE, max_reques
             headers["Content-Type"] = "application/json"
         connection.request("GET" if data is None else "POST", path, body=raw, headers=headers)
         response = connection.getresponse()
+        if response.status in (408, 429, 500, 502, 503, 504):
+            raise ConnectionError(f"Endpoint temporarily unavailable (HTTP {response.status}).")
         if response.length is not None and response.length > max_response:
             raise ValueError("response too large")
         raw = response.read(max_response + 1)
@@ -131,6 +133,8 @@ def request(url, path, data, *, timeout=8, max_response=MAX_RESPONSE, max_reques
         if expired.is_set() or time.monotonic() >= deadline:
             raise TimeoutError("network request deadline exceeded")
         return value
+    except (http.client.RemoteDisconnected, http.client.IncompleteRead) as error:
+        raise ConnectionError("The connection closed before a complete response arrived.") from error
     except http.client.HTTPException as error:
         if expired.is_set():
             raise TimeoutError("network request deadline exceeded") from error

@@ -13,7 +13,8 @@ def package(worker, platform, output):
     windows = platform == "windows"
     name = "vanite-worker.exe" if windows else "vanite-worker"
     version = tomllib.loads((root/"pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    files = {f"bin/{name}":worker, "THIRD-PARTY-NOTICES.txt":root/"worker/THIRD-PARTY-NOTICES.txt"}
+    files = {f"bin/{name}":worker, "THIRD-PARTY-NOTICES.txt":root/"worker/THIRD-PARTY-NOTICES.txt",
+             "vanite/vanite.png":root/"web/static/vanite.png"}
     for f in [root/"LICENSE",root/"README.md",root/"pyproject.toml",*sorted((root/"vanite").glob("*.py")),
               root/"worker/vendor/vanity-pro/LICENSE", *sorted((root/"worker/vendor/vanity-pro/licenses").glob("*.txt"))]:
         files[f.relative_to(root).as_posix()] = f
@@ -24,7 +25,7 @@ def package(worker, platform, output):
         raise ValueError("The kit requires an explicit vanite package list")
     config = config.replace(packages, 'packages = ["vanite", "vanite.bin"]')
     config += f'\n[tool.setuptools.package-dir]\n"vanite.bin" = "bin"\n'
-    config += f'\n[tool.setuptools.package-data]\n"vanite.bin" = ["{name}"]\n'
+    config += f'\n[tool.setuptools.package-data]\n"vanite" = ["vanite.png"]\n"vanite.bin" = ["{name}"]\n'
     contents["pyproject.toml"] = config.encode("utf-8")
     wheel_platform = "win_amd64" if windows else "linux_x86_64"
     wheel_config = f"[bdist_wheel]\nplat_name = {wheel_platform}\n"

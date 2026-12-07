@@ -10,7 +10,7 @@ from typing import Callable
 from . import protocol as ref
 from .keys import publish_private, replace_private
 from . import sdk_tx
-from .sdk_mining import _compact, rpc_hash
+from .sdk_mining import ChainNotReady, _compact, rpc_hash
 DOMAIN = ref.BOUNTY_TRANSACTION_DOMAIN
 TRANSFER_DOMAIN = ref.TRANSFER_DOMAIN
 TOKEN_DECIMALS = 8
@@ -148,12 +148,12 @@ class Wallet:
     def check_claim(self, ident, head):
         health = self.rpc("system_health")
         if health.get("isSyncing") is not False:
-            raise ValueError("The validating node is syncing.")
+            raise ChainNotReady("The validating node is syncing.")
         record = self.record(ident, head)
         if record["state"]["status"] != "open" or head["height"] + self.inclusion_margin() >= record["refund"]:
             raise ValueError("The claim is past its safe inclusion window.")
         if self.head()["hash"] != head["hash"]:
-            raise ValueError("The selected chain changed. Review the bounty again.")
+            raise ChainNotReady("The chain advanced during validation. Check the bounty at the new tip.")
         return record
 
     def _inclusion(self, xt, ident, height, block, floor, seen):
@@ -181,7 +181,7 @@ class Wallet:
             height -= 1
         return None
 
-    def include_remote(self, wire, claim_id=None):
+    def include_remote(self, wire, claim_id=None, *, verify_terms=None):
         xt = wire
         sender, nonce, _, tag, body = sdk_tx.decode(xt)
         if self.context.inclusion and tag not in (0, 1, 2):
@@ -229,8 +229,10 @@ class Wallet:
                     raise ValueError("Wallet action paused before broadcast.")
                 if pending.get("claim"):
                     record = self.check_claim(pending["claim"], head)
+                    if verify_terms:
+                        verify_terms(record)
                     if head["height"] - record["opening"] + 1 < self.context.confirmations:
-                        raise ValueError("Wait for the canonical bounty opening to confirm before retrying.")
+                        raise ChainNotReady("Waiting for the canonical bounty opening to confirm.")
                 fee = self.rpc("vanity_fee", xt, head["hash"])
                 if type(fee) is not int or not 0 < fee <= self.coin:
                     raise ValueError("The validating node's SDK fee exceeds the approved one-VNTE limit.")
@@ -267,7 +269,7 @@ class Wallet:
                         raise
                 broadcast = True
             self.pause()
-        raise ValueError(f"Timed out waiting for inclusion. Use 'resume' for {ident}.")
+        raise ChainNotReady(f"Timed out waiting for inclusion. Use 'resume' for {ident}.")
 
     def send(self, destination, amount):
         if (
@@ -433,15 +435,17 @@ class Wallet:
         result["buyer_key_verified"] = True
         return result, key
 
-    def claim(self, ident, match):
+    def claim(self, ident, match, *, before_submit=None, verify_terms=None):
         timeout = time.monotonic() + self.context.timeout
         while True:
             head = self.head()
             record = self.check_claim(ident, head)
+            if verify_terms:
+                verify_terms(record)
             if head["height"] - record["opening"] + 1 >= self.context.confirmations:
                 break
             if time.monotonic() >= timeout:
-                raise ValueError("Timed out waiting for the bounty opening to confirm.")
+                raise ChainNotReady("Timed out waiting for the bounty opening to confirm.")
             self.pause()
         pre = ref.unhex(match["preheader"], 205)
         header = ref.Header.parse(pre)
@@ -458,7 +462,10 @@ class Wallet:
         mask = record["pattern"] if record["kind"] == "prefix" else record["pattern"].rjust(40, "?")
         if owned != mined or address.hex() != match["address"] or not ref.mask_match(address, mask):
             raise ValueError("The saved work does not solve the approved bounty.")
-        self.include(self.wire(2, "finder", bounty + scalar + pre + counter.to_bytes(8, "little")), ident)
+        wire = self.wire(2, "finder", bounty + scalar + pre + counter.to_bytes(8, "little"))
+        if before_submit:
+            before_submit()
+        self.include_remote(wire, ident, verify_terms=verify_terms)
         return self.show(ident)
 
     def refund(self, ident):

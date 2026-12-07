@@ -29,4 +29,11 @@ for paid listings. Each posting creates a fresh buyer key. Recovering a bounty
 again returns the first address you recovered from it. Post a new bounty for
 another address. Turn on **Include closed** to browse claimed and expired listings.
 
+To claim automatically in **Solo** or **Pool + search (TLS)**, enable **Bounties → Auto-claim matches**.
+Desktop remembers this setting for the current wallet and network. When your miner saves a new bounty match,
+your finder wallet signs and submits the claim in the background. Keep enough test VNTE in that wallet for the
+network fee, capped at 1 VNTE per claim. The Bounties page shows when the chain confirms payment.
+Turning the setting off pauses queued claims. When enabled again, Desktop picks up eligible saved work.
+If a claim needs review, the match stays in your wallet for **Claim match** or **Wallet → Resume pending**.
+
 For a private CPU rehearsal, set `VANITE_NETWORK=local-v3` before launching Desktop. Its bundled node uses a separate chain directory. For an isolated review, launch with `--directory PATH_TO_TEST_WALLET --node-directory PATH_TO_TEST_CHAIN`. Use Alt+1 through Alt+4 to switch between Wallet, Miner, Bounties and Full node.

@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 from . import settings
-from .bounty_market import Bounty, BountyMarket, MIN_SEARCH_BLOCKS, coins
+from .bounty_market import Bounty, BountyMarket, ClaimDeferred, MIN_SEARCH_BLOCKS, coins
 from .desktop_ui import layout_toolbar, scrollable_body, table_scrollbars
 from .ledger import parse_coins
 
@@ -31,6 +31,9 @@ class MarketplacePane(ttk.Frame):
         self.summary = tk.StringVar(self, "Open the marketplace to read on-chain bounties.")
         self.activity = tk.StringVar(self, "")
         self.wallet_status = tk.StringVar(self, "")
+        self.auto_claim = tk.BooleanVar(self)
+        self.claim_queue = {}
+        self.claim_cancel = None
         body = scrollable_body(self)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(2, weight=1)
@@ -72,7 +75,13 @@ class MarketplacePane(ttk.Frame):
             menu.add_command(label=text, command=fn)
         other.configure(menu=menu)
         layout_toolbar(buttons, search, claim, other)
-        for row, var in ((4, self.summary), (5, self.activity), (6, self.wallet_status)):
+        claiming = ttk.Frame(body)
+        claiming.grid(row=4, sticky="ew", pady=(0, 6))
+        toggle = ttk.Checkbutton(claiming, text="Auto-claim matches", variable=self.auto_claim,
+                                 command=self.toggle_auto_claim)
+        fee = ttk.Label(claiming, text="Maximum fee 1 VNTE per claim", style="Muted.TLabel")
+        layout_toolbar(claiming, toggle, fee)
+        for row, var in ((5, self.summary), (6, self.activity), (7, self.wallet_status)):
             line = ttk.Label(body, textvariable=var, style="Muted.TLabel", wraplength=600)
             line.grid(row=row, column=0, sticky="ew")
             line.bind("<Configure>", lambda event, label=line: label.configure(wraplength=max(180, event.width)))
@@ -80,6 +89,7 @@ class MarketplacePane(ttk.Frame):
             if not var.get():
                 line.grid_remove()
         self.more.state(["disabled"])
+        self.load_auto_claims()
         self.after(120, self._poll)
         self.after(15000, self._refresh_visible)
 
@@ -112,7 +122,7 @@ class MarketplacePane(ttk.Frame):
             self.refresh()
         self.after(15000, self._refresh_visible)
 
-    def run_task(self, kind, work, success):
+    def run_task(self, kind, work, success, on_error=None):
         if kind in self.busy or self.cancel.is_set():
             return False
         self.busy.add(kind)
@@ -120,15 +130,15 @@ class MarketplacePane(ttk.Frame):
             try:
                 value = work()
             except Exception as exc:
-                self.replies.put((kind, None, str(exc), success))
+                self.replies.put((kind, None, exc, success, on_error))
             else:
-                self.replies.put((kind, value, None, success))
+                self.replies.put((kind, value, None, success, on_error))
         threading.Thread(target=run, name="market-" + kind, daemon=True).start()
         return True
 
     def _poll(self):
         while not self.replies.empty():
-            kind, value, error, callback = self.replies.get_nowait()
+            kind, value, error, callback, on_error = self.replies.get_nowait()
             self.busy.discard(kind)
             if self.cancel.is_set():
                 continue
@@ -136,14 +146,83 @@ class MarketplacePane(ttk.Frame):
                 self.mine_only.state(["!disabled"])
                 self.closed_toggle.state(["!disabled"])
             if error:
-                (self.wallet_status if kind == "wallet" else self.summary).set(error)
+                if on_error:
+                    on_error(error)
+                else:
+                    (self.wallet_status if kind == "wallet" else self.summary).set(str(error))
             else:
                 callback(value)
+        self.start_queued_claim()
         if not self.cancel.is_set() or self.busy:
             self.after(120, self._poll)
 
     def shutdown(self):
         self.cancel.set()
+        if self.claim_cancel:
+            self.claim_cancel.set()
+
+    def load_auto_claims(self):
+        self.auto_claim.set(self.window.search_target.auto_claim.is_set())
+        self.claim_queue.clear()
+        if self.auto_claim.get():
+            try:
+                self.claim_queue.update(dict.fromkeys(self.market().queued_claims(), 0))
+            except (ValueError, OSError) as exc:
+                self.wallet_status.set(f"Could not read queued bounty claims. {exc}")
+
+    def toggle_auto_claim(self):
+        try:
+            self.window.set_auto_claim(self.auto_claim.get())
+        except (OSError, TypeError, ValueError) as exc:
+            self.auto_claim.set(self.window.search_target.auto_claim.is_set())
+            self.wallet_status.set(f"Could not save the auto-claim setting. {exc}")
+            return
+        if not self.auto_claim.get() and self.claim_cancel:
+            self.claim_cancel.set()
+        self.load_auto_claims()
+        self.activity.set("New bounty matches will be claimed automatically." if self.auto_claim.get()
+                          else "Auto-claim is off. You can claim saved matches manually.")
+
+    def start_queued_claim(self):
+        if (not self.claim_queue or not self.auto_claim.get() or self.cancel.is_set() or
+                "wallet" in self.busy or self.window.wallet_pane.busy in ("transaction", "files")):
+            return
+        now = time.monotonic()
+        ident = next((key for key, ready in self.claim_queue.items() if ready <= now), None)
+        if ident is None:
+            return
+        label = ident[:14] + "…"
+        try:
+            market = self.market()
+        except ValueError as exc:
+            self.claim_queue.pop(ident)
+            self.wallet_status.set(f"Auto-claim for {label} needs attention. {exc}")
+            return
+        cancel = self.claim_cancel = threading.Event()
+
+        def done(receipt):
+            self.claim_cancel = None
+            self.claim_queue.pop(ident, None)
+            if receipt:
+                self.wallet_status.set(f"Auto-claim confirmed. Bounty {label} paid your finder wallet.")
+                self.refresh(ident=ident)
+            else:
+                self.wallet_status.set(f"Match saved for {label}.")
+
+        def failed(exc):
+            self.claim_cancel = None
+            if not self.auto_claim.get():
+                return
+            if isinstance(exc, (ClaimDeferred, OSError)) or cancel.is_set():
+                delay = exc.retry_seconds if isinstance(exc, ClaimDeferred) else 15
+                self.claim_queue[ident] = time.monotonic() + delay
+                self.wallet_status.set(f"Auto-claim for {label} is queued. {exc}")
+            else:
+                self.claim_queue.pop(ident, None)
+                self.wallet_status.set(f"Auto-claim for {label} needs attention. {exc} Your match is saved.")
+
+        self.wallet_status.set(f"Claiming bounty {label} from your finder wallet…")
+        self.run_task("wallet", lambda: market.transact("auto_claim", ident=ident, cancel=cancel), done, failed)
 
     def refresh(self, more=False, ident=None):
         if "read" in self.busy or (more and not self.cursor):
@@ -282,7 +361,12 @@ class MarketplacePane(ttk.Frame):
 
     def mining_event(self, event):
         if event["event"] == "bounty_match":
-            self.activity.set(f"Match saved for {event['id'][:14]}…. Select it and choose Claim match. Block mining continues.")
+            if event.get("auto_claim") and self.auto_claim.get():
+                self.claim_queue.setdefault(event["id"], 0)
+                self.activity.set(f"Match saved for {event['id'][:14]}…. Mining continues.")
+                self.start_queued_claim()
+            else:
+                self.activity.set(f"Match saved for {event['id'][:14]}…. Select it and choose Claim match. Block mining continues.")
             self.refresh(ident=event["id"])
         elif event["event"] == "bounty_unavailable":
             self.activity.set("The bounty changed or has too little time left. Block mining continues.")

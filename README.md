@@ -18,7 +18,9 @@ In the Desktop 0.8 review build, open **Full node** and choose **Start node** to
   recover a returned receipt.
 - **Bounties** lets you browse, post, search and claim. It hides paid and
   expired jobs by default. Use **Include closed** to view closed
-  jobs or recover your key from a paid bounty.
+  jobs or recover your key from a paid bounty. Enable **Auto-claim matches**
+  to have the finder wallet sign and submit new matches while mining continues.
+  The setting defaults to off for each wallet and network. Each claim has a maximum fee of 1 test VNTE.
 
 From a source installation, use `vanite-desktop`, `vanite-wallet --gui`, or
 `vanite-miner --gui`. See the [packaging instructions](desktop/BUILD.md) to build
@@ -50,6 +52,7 @@ vanite-miner --mode tcp --backend cpu
 vanite-miner --mode search --backend gpu --device 0 --prefix cafe
 vanite-miner --mode search --suffix bead --public-request public-request.json
 vanite-miner --mode search --bounty 0x<opening-id>
+vanite-miner --mode search --bounty 0x<opening-id> --auto-claim
 vanite-miner --backend gpu --device 0 --bounty 0x<opening-id>
 ~~~
 
@@ -57,7 +60,7 @@ Block-only mining needs no address pattern. The GPU checks both predicates when 
 
 Pool mode defaults to `stratum+tls://pool.vanite.org:3443` or `stratum+tcp://pool.vanite.org:3333`. Set `--pool URL` to use another `vanite/1` endpoint. The scheme selects the transport. TLS verifies the hostname and certificate. The miner submits shares under the public receiving address from `--recipient` or the local wallet, with an optional rig label. Accepted and rejected shares appear in the miner. Enter your receiving address on the dashboard to see pool credit and payouts. [Pool dashboard](https://pool.vanite.org/) · [Pool guide](https://github.com/Vanite-VNTE/vanite-docs/blob/main/POOL.md)
 
-Custom jobs use `--mode search` and default to `stratum+tls://pool.vanite.org:3444` with the `vanite/search/1` profile. Your miner chooses the search and verifies the blinded public base and work tag on every job. Wallet keys stay on your computer. The pool credits shares to your payout address under PPLNS. Use `vanite-wallet list` to find an opening, then run `vanite-miner --mode search --bounty 0x<opening-id>`. After a match, run `vanite-wallet claim 0x<opening-id>` from the same wallet. A successful claim pays the finder. Personal and friend searches use only the TLS pool connection.
+Custom jobs use `--mode search` and default to `stratum+tls://pool.vanite.org:3444` with the `vanite/search/1` profile. Your miner chooses the search and verifies the blinded public base and work tag on every job. Wallet keys stay on your computer. The pool credits shares to your payout address under PPLNS. Use `vanite-wallet list` to find an opening, then run `vanite-miner --mode search --bounty 0x<opening-id>`. Add `--auto-claim` to submit a new match in the background. Restart with the same bounty ID, wallet and flag to resume a queued claim. For a manual claim, run `vanite-wallet claim 0x<opening-id>` from the finder wallet. A successful claim pays the finder. Personal and friend searches use only the TLS pool connection.
 
 With `--gui`, explicit mode, pool and worker settings override saved settings. Use `--prefix HEX` or `--suffix HEX` for a personal search, or `--bounty ID` for an open listing. Review the settings and press **Start mining**.
 

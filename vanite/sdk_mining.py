@@ -132,8 +132,13 @@ class SdkWork:
         return "0x" + blake2b(self.seal_prefix + seal, digest_size=32).hexdigest()
 
 
+class ChainNotReady(ValueError):
+    """A fresh chain view or more confirmations are needed to proceed."""
+
+
 class SdkMiningNode:
     parse = staticmethod(SdkWork.parse)
+    retryable_rpc_codes = ()
 
     def __init__(self, url, chain_id, recipient="", request=None):
         self.url = url
@@ -152,6 +157,8 @@ class SdkMiningNode:
         if "error" in reply:
             error = reply["error"]
             message = error.get("message", "") if isinstance(error, dict) else ""
+            if isinstance(error, dict) and error.get("code") in self.retryable_rpc_codes:
+                raise ConnectionError(f"{method} is temporarily unavailable. {str(message)[:180]}")
             raise ValueError(f"{method} was rejected. {str(message)[:180]}")
         if "result" not in reply:
             raise ValueError("Incomplete v2 JSON-RPC response")
@@ -170,7 +177,7 @@ class SdkMiningNode:
         if rpc_hash(self.rpc("chain_getBlockHash", 0)) != self.chain_id:
             raise ValueError("The node’s genesis does not match the selected testnet.")
         if self.rpc("system_health").get("isSyncing") is not False:
-            raise ValueError("The v3 node is syncing. Start mining when it has caught up.")
+            raise ChainNotReady("The v3 node is syncing. Start mining when it has caught up.")
 
     def template(self, base, nonce):
         tip = self.tip()

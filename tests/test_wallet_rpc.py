@@ -76,3 +76,14 @@ class WalletRpcTest(unittest.TestCase):
         self.assertNotIsInstance(wallet_connection(PUBLIC_V3, PUBLIC_V3.default_rpc), PublicWalletNode)
         with self.assertRaises(ValueError):
             wallet_origin("http://remote.example")
+
+    def test_public_claim_can_retry_connection_and_gateway_backpressure(self):
+        node = PublicWalletNode(PUBLIC_RPC, PUBLIC_V3.chain_id, request=Mock())
+        node.request.side_effect = TimeoutError("lost reply")
+        with self.assertRaisesRegex(ConnectionError, "lost reply"):
+            node.rpc("vanity_tip")
+        node.request.side_effect = None
+        for code in (-32001, -32005, -32602):
+            node.request.return_value = {"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": "RPC error"}}
+            with self.subTest(code=code), self.assertRaises(ValueError if code == -32602 else ConnectionError):
+                node.rpc("vanity_tip")
