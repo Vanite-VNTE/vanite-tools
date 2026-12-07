@@ -9,6 +9,7 @@ import webbrowser
 
 from . import settings
 from .bounty_market import BountyMarket, coins
+from .desktop_ui import layout_tiles, layout_toolbar, scrollable_body, table_scrollbars
 from .ledger import parse_coins
 from .wallet_activity import account_state, activity_page, pending_transaction
 from .wallet_files import backup_wallet, create_wallet, open_wallet, receiving_address, restore_wallet
@@ -46,36 +47,42 @@ class WalletPane(ttk.Frame):
         self.after(12000, self._refresh_visible)
 
     def _layout(self):
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(5, weight=1)
-        balance = ttk.Frame(self)
+        body = scrollable_body(self)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(5, weight=1)
+        balance = ttk.Frame(body)
         balance.grid(sticky="ew")
+        tiles = []
         for column, title, value in ((0, "Available balance · VNTE", self.spendable),
                                      (1, "Locked in bounties · VNTE", self.held)):
-            balance.columnconfigure(column, weight=3 if column == 0 else 2, uniform="wallet-balance")
             tile = ttk.Frame(balance, style="Panel.TFrame", padding=(14, 12))
-            tile.grid(row=0, column=column, sticky="nsew", padx=(0, 8) if column == 0 else 0)
+            tiles.append(tile)
             tile.columnconfigure(0, weight=1)
             ttk.Label(tile, text=title, style="Panel.TLabel").grid(row=0, column=0, sticky="w")
             ttk.Label(tile, textvariable=value, style="Balance.TLabel" if column == 0 else "Value.TLabel").grid(
                 row=1, column=0, sticky="w")
+        layout_tiles(balance, tiles, gap=8)
 
-        receive = ttk.Frame(self, style="Panel.TFrame", padding=(14, 10))
+        receive = ttk.Frame(body, style="Panel.TFrame", padding=(14, 10))
         receive.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         receive.columnconfigure(0, weight=1)
-        ttk.Label(receive, text="Receiving address", style="Panel.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Entry(receive, textvariable=self.address, state="readonly", style="Code.TEntry").grid(
-            row=1, column=0, sticky="ew", padx=(0, 8), pady=(4, 0))
+        ttk.Label(receive, text="Receiving address", style="Panel.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        address = ttk.Entry(receive, textvariable=self.address, state="readonly", style="Code.TEntry")
         self.copy_button = ttk.Button(receive, text="Copy address", command=self.copy_address)
-        self.copy_button.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(4, 0))
         self.send_button = ttk.Button(receive, text="Send VNTE…", style="Go.TButton", command=self.send_dialog)
-        self.send_button.grid(row=1, column=2, sticky="ew", pady=(4, 0))
+        def fit_address(event):
+            compact = event.width < sum(w.winfo_reqwidth() for w in (address, self.copy_button, self.send_button)) + 44
+            address.grid(row=1, column=0, columnspan=3 if compact else 1, sticky="ew",
+                         padx=(0, 0 if compact else 8), pady=(4, 0))
+            row = 2 if compact else 1
+            self.copy_button.grid(row=row, column=1, sticky="e", padx=(0, 8), pady=(4, 0))
+            self.send_button.grid(row=row, column=2, sticky="e", pady=(4, 0))
+        receive.bind("<Configure>", fit_address)
 
-        actions = ttk.Frame(self, padding=(0, 8, 0, 0))
-        actions.grid(row=2, column=0, sticky="ew")
-        ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left", padx=(0, 8))
+        actions = ttk.Frame(body)
+        actions.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        refresh = ttk.Button(actions, text="Refresh", command=self.refresh)
         self.address_explorer = ttk.Button(actions, text="View address in explorer", command=self.open_address)
-        self.address_explorer.pack(side="left")
         files = ttk.Menubutton(actions, text="Wallet files")
         menu = tk.Menu(files, tearoff=False)
         for text, command in (
@@ -88,9 +95,9 @@ class WalletPane(ttk.Frame):
         ):
             menu.add_command(label=text, command=command)
         files.configure(menu=menu)
-        files.pack(side="right")
+        layout_toolbar(actions, refresh, self.address_explorer, files)
 
-        status = ttk.Frame(self, padding=(0, 8, 0, 0))
+        status = ttk.Frame(body, padding=(0, 8, 0, 0))
         status.grid(row=3, column=0, sticky="ew")
         status.columnconfigure(0, weight=1)
         self._status_label(status, self.connection, 0)
@@ -105,7 +112,7 @@ class WalletPane(ttk.Frame):
         self.transaction_button.pack(side="left")
         self._status_label(status, self.pending, 3)
 
-        header = ttk.Frame(self, padding=(0, 10, 0, 4))
+        header = ttk.Frame(body, padding=(0, 10, 0, 4))
         header.grid(row=4, column=0, sticky="ew")
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text="Account activity", style="Section.TLabel").grid(row=0, column=0, sticky="w")
@@ -116,7 +123,7 @@ class WalletPane(ttk.Frame):
         self.item_button = ttk.Button(header, text="Open selected", command=self.open_activity)
         self.item_button.grid(row=0, column=1, padx=6)
 
-        listing = ttk.Frame(self)
+        listing = ttk.Frame(body)
         listing.grid(row=5, column=0, sticky="nsew")
         listing.columnconfigure(0, weight=1)
         listing.rowconfigure(0, weight=1)
@@ -126,13 +133,11 @@ class WalletPane(ttk.Frame):
             self.table.heading(col, text=title, anchor="w")
             self.table.column(col, width=width, minwidth=55, anchor="w", stretch=col in ("type", "id"))
         self.table.grid(sticky="nsew")
-        scroll = ttk.Scrollbar(listing, command=self.table.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.table.configure(yscrollcommand=scroll.set)
+        table_scrollbars(listing, self.table)
         self.table.bind("<<TreeviewSelect>>", lambda _: self._controls())
         self.table.bind("<Double-1>", lambda _: self.open_activity())
         self.activity_empty = ttk.Label(self.table, text="No recent account activity", style="Panel.TLabel")
-        ttk.Label(self, textvariable=self.activity_note, style="Muted.TLabel").grid(row=6, column=0, sticky="w", pady=(5, 0))
+        ttk.Label(body, textvariable=self.activity_note, style="Muted.TLabel").grid(row=6, column=0, sticky="w", pady=(5, 0))
         self._controls()
 
     @staticmethod

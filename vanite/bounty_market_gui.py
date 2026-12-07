@@ -8,6 +8,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 from . import settings
 from .bounty_market import Bounty, BountyMarket, MIN_SEARCH_BLOCKS, coins
+from .desktop_ui import layout_toolbar, scrollable_body, table_scrollbars
 from .ledger import parse_coins
 
 
@@ -30,25 +31,24 @@ class MarketplacePane(ttk.Frame):
         self.summary = tk.StringVar(self, "Open the marketplace to read on-chain bounties.")
         self.activity = tk.StringVar(self, "")
         self.wallet_status = tk.StringVar(self, "")
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
-        bar = ttk.Frame(self)
+        body = scrollable_body(self)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(2, weight=1)
+        bar = ttk.Frame(body)
         bar.grid(sticky="ew")
-        ttk.Button(bar, text="Post bounty…", style="Go.TButton", command=self.post).pack(side="left", padx=(0, 8))
-        ttk.Button(bar, text="Find by ID…", command=self.lookup).pack(side="left")
+        post = ttk.Button(bar, text="Post bounty…", style="Go.TButton", command=self.post)
+        find = ttk.Button(bar, text="Find by ID…", command=self.lookup)
         self.refresh_button = ttk.Button(bar, text="Refresh", command=self.refresh)
-        self.refresh_button.pack(side="right")
-        filters = ttk.Frame(self)
+        layout_toolbar(bar, post, find, self.refresh_button)
+        filters = ttk.Frame(body)
         filters.grid(row=1, sticky="ew", pady=(12, 5))
         self.mine_only = ttk.Checkbutton(filters, text="My bounties", variable=self.mine, command=self.filters_changed)
-        self.mine_only.pack(side="left", padx=(0, 12))
         self.closed_toggle = ttk.Checkbutton(filters, text="Include closed", variable=self.include_closed,
                                              command=self.filters_changed)
-        self.closed_toggle.pack(side="left")
         self.more = ttk.Button(filters, text="Next page", command=lambda: self.refresh(more=True))
-        self.more.pack(side="right")
+        layout_toolbar(filters, self.mine_only, self.closed_toggle, self.more)
 
-        listing = ttk.Frame(self)
+        listing = ttk.Frame(body)
         listing.grid(row=2, column=0, sticky="nsew")
         listing.columnconfigure(0, weight=1)
         listing.rowconfigure(0, weight=1)
@@ -59,23 +59,21 @@ class MarketplacePane(ttk.Frame):
             self.table.heading(name, text=title, anchor="w")
             self.table.column(name, width=width, minwidth=55, anchor="w", stretch=name in ("pattern", "status"))
         self.table.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(listing, command=self.table.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.table.configure(yscrollcommand=scroll.set)
+        table_scrollbars(listing, self.table)
         self.empty = ttk.Label(self.table, style="Panel.TLabel")
-        buttons = ttk.Frame(self)
+        buttons = ttk.Frame(body)
         buttons.grid(row=3, column=0, sticky="ew", pady=(9, 5))
-        for text, fn in (("Search selected", self.search), ("Claim match…", self.claim)):
-            ttk.Button(buttons, text=text, command=fn).pack(side="left", padx=(0, 6))
+        search = ttk.Button(buttons, text="Search selected", command=self.search)
+        claim = ttk.Button(buttons, text="Claim match…", command=self.claim)
         other = ttk.Menubutton(buttons, text="More actions")
         menu = tk.Menu(other, tearoff=False)
         for text, fn in (("Copy bounty ID", self.copy_id), ("Recover buyer key", self.recover),
                          ("Stop bounty search", self.stop_search)):
             menu.add_command(label=text, command=fn)
         other.configure(menu=menu)
-        other.pack(side="right")
+        layout_toolbar(buttons, search, claim, other)
         for row, var in ((4, self.summary), (5, self.activity), (6, self.wallet_status)):
-            line = ttk.Label(self, textvariable=var, style="Muted.TLabel", wraplength=600)
+            line = ttk.Label(body, textvariable=var, style="Muted.TLabel", wraplength=600)
             line.grid(row=row, column=0, sticky="ew")
             line.bind("<Configure>", lambda event, label=line: label.configure(wraplength=max(180, event.width)))
             var.trace_add("write", lambda *_, label=line, value=var: label.grid() if value.get() else label.grid_remove())

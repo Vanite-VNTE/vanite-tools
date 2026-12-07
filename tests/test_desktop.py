@@ -16,6 +16,82 @@ from vanite.wallet_activity import pending_transaction
 from vanite.wallet_files import backup_wallet, create_wallet, open_wallet, restore_wallet
 
 
+class DesktopLayoutTest(unittest.TestCase):
+    def test_sidebar_fits_the_logo_at_different_display_scales(self):
+        import tkinter as tk
+        from vanite.desktop_ui import workspace
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable ({exc})")
+        root.attributes("-alpha", 0)
+        self.addCleanup(root.destroy)
+        self.addCleanup(root.tk.call, "tk", "scaling", root.tk.call("tk", "scaling"))
+        for dpi in (96, 144, 192):
+            root.tk.call("tk", "scaling", dpi / 72)
+            window = tk.Toplevel(root)
+            window.attributes("-alpha", 0)
+            app = SimpleNamespace(root=window, network=LOCAL_V3)
+            workspace(app)
+            rail = app.nav.master
+            brand, = rail.grid_slaves(row=0, column=0)
+            mark = next(label for label in brand.winfo_children() if label.cget("image"))
+            word = next(label for label in brand.winfo_children() if label.cget("text") == "Vanite")
+            self.assertAlmostEqual(app.logo.width(), min(app.icon.width(), window.winfo_pixels("24p")), delta=2)
+            for size in ("1120x770", "840x550", "1366x768", "1920x1080", "840x550", "1120x770"):
+                with self.subTest(dpi=dpi, size=size):
+                    window.geometry(size)
+                    window.update()
+                    self.assertTrue(word.winfo_ismapped())
+                    self.assertGreaterEqual(mark.winfo_width(), mark.winfo_reqwidth())
+                    self.assertGreaterEqual(word.winfo_width(), word.winfo_reqwidth())
+                    self.assertLessEqual(mark.winfo_rootx() + mark.winfo_width(), word.winfo_rootx())
+                    self.assertLess(word.winfo_rootx() + word.winfo_width(), rail.winfo_rootx() + rail.winfo_width())
+            window.destroy()
+
+    def test_narrow_page_wraps_actions_and_scrolls_to_keyboard_focus(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from vanite.desktop_ui import layout_toolbar, scrollable_body
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable ({exc})")
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        page = ttk.Frame(root)
+        page.pack(fill="both", expand=True)
+        body = scrollable_body(page)
+        bar = ttk.Frame(body)
+        bar.pack(fill="x")
+        actions = [ttk.Button(bar, text=name, width=12) for name in ("Search", "Claim", "More actions")]
+        layout_toolbar(bar, *actions)
+        panel = ttk.Frame(body)
+        panel.pack(fill="x")
+        ttk.Frame(panel, height=250).pack()
+        actions_row = ttk.Frame(panel)
+        actions_row.pack(fill="x")
+        last = ttk.Button(actions_row, text="Last action")
+        last.pack()
+        ttk.Frame(panel, height=250).pack()
+        for width, wrapped in ((720, False), (230, True), (720, False)):
+            root.geometry(f"{width}x150")
+            root.update()
+            with self.subTest(width=width):
+                self.assertEqual(actions[0].winfo_y() < actions[-1].winfo_y(), wrapped)
+                for button in actions:
+                    self.assertLessEqual(button.winfo_x() + button.winfo_reqwidth(), bar.winfo_width())
+        root.focus_force()
+        root.update()
+        last.focus_force()
+        root.update()
+        self.assertGreater(body.master.yview()[0], 0)
+        self.assertGreaterEqual(last.winfo_rooty(), body.master.winfo_rooty())
+        self.assertLessEqual(last.winfo_rooty() + last.winfo_height(), body.master.winfo_rooty() + body.master.winfo_height())
+
+
 class DesktopWalletTest(unittest.TestCase):
     def test_vanity_key_import_and_encrypted_backup_preserve_pending_and_matches(self):
         chain = LOCAL_V3.chain_id.hex()

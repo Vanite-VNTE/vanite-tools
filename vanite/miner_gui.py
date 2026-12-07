@@ -28,7 +28,8 @@ from .bounty_market import BountyMarket, SearchTarget
 from .sdk_mining import V3_NETWORK, SdkMiningNode, SdkNetwork, rpc_hash
 from .public_rpc import default_wallet_rpc, wallet_connection, wallet_origin
 from .desktop_node import ManagedNode, profile
-from .desktop_ui import ACCENT, BG, CARD, FIELD, FG, MUTED, RAIL, RAIL_ACTIVE, WARNING, NodePane, navigation, scrollable_miner, workspace
+from .desktop_ui import (ACCENT, BG, CARD, FIELD, FG, MUTED, RAIL, RAIL_ACTIVE, WARNING, NodePane,
+                         layout_tiles, layout_toolbar, navigation, scrollable_body, table_scrollbars, workspace)
 from .wallet_gui import WalletPane
 
 
@@ -206,24 +207,25 @@ class MinerWindow:
         if self.search_target is not None:
             self.wallet_pane = WalletPane(self.tabs, self)
             self.tabs.add(self.wallet_pane, text="Wallet")
-        self.miner_page, body = scrollable_miner(self.tabs)
+        self.miner_page = ttk.Frame(self.tabs)
+        body = scrollable_body(self.miner_page, padding=2)
         self.tabs.add(self.miner_page, text="Miner")
         body.columnconfigure(0, weight=1)
         body.rowconfigure(4, weight=1)
 
         mining_header = tk.Frame(body, bg=BG)
         mining_header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        mining_header.columnconfigure(5, weight=1)
-        label(mining_header, "Mining mode", size=12, bold=True).grid(row=0, column=0, sticky="w", padx=(0, 10))
-        for col, (mode, title) in enumerate((("solo", "Solo"), ("tcp", "Pool (TCP)"), ("tls", "Pool (TLS)"),
-                                            ("search", "Pool + search (TLS)")), 1):
+        mode_label = label(mining_header, "Mining mode", size=12, bold=True)
+        choices = []
+        for mode, title in (("solo", "Solo"), ("tcp", "Pool (TCP)"), ("tls", "Pool (TLS)"),
+                            ("search", "Pool + search (TLS)")):
             choice = ttk.Radiobutton(mining_header, text=title, value=mode, variable=self.mode,
                                      command=self._mode_changed)
-            choice.grid(row=0, column=col, sticky="w", padx=(0, 6))
-            self.controls.append(choice)
+            choices.append(choice)
+        self.controls.extend(choices)
         self.badge = label(mining_header, textvariable=self.status, color=ACCENT, bold=True, padx=12, pady=4)
         self.badge.configure(bg=CARD)
-        self.badge.grid(row=0, column=5, sticky="e")
+        layout_toolbar(mining_header, mode_label, *choices, self.badge)
 
         setup = tk.Frame(body, bg=CARD, padx=14, pady=10)
         setup.grid(row=3, column=0, sticky="ew", pady=(0, 10))
@@ -295,14 +297,15 @@ class MinerWindow:
 
         metrics = tk.Frame(body, bg=BG)
         metrics.grid(row=2, column=0, sticky="ew", pady=(0, 12))
-        for i, (name, var) in enumerate((("Hashrate", self.rate), ("Candidates", self.candidates),
-                                        (self.accepted_label, self.accepted), (self.result_label, self.found))):
-            metrics.columnconfigure(i, weight=1, uniform="metric")
+        tiles = []
+        for name, var in (("Hashrate", self.rate), ("Candidates", self.candidates),
+                          (self.accepted_label, self.accepted), (self.result_label, self.found)):
             tile = tk.Frame(metrics, bg=CARD, padx=10, pady=6)
-            tile.grid(row=0, column=i, sticky="nsew", padx=(0, 2 if i < 3 else 0))
+            tiles.append(tile)
             caption = {"textvariable": name} if isinstance(name, tk.StringVar) else {"text": name}
             label(tile, size=9, color=MUTED, **caption).pack(anchor="w")
             label(tile, textvariable=var, size=15, bold=True, fixed=True).pack(anchor="w")
+        layout_tiles(metrics, tiles, gap=2)
 
         if self.search_target is not None:
             from .bounty_market_gui import MarketplacePane
@@ -335,9 +338,7 @@ class MinerWindow:
         self.results.column("pattern", width=125, minwidth=65, stretch=False)
         self.results.column("address", width=340, minwidth=300, stretch=True)
         self.results.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(table, command=self.results.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.results.configure(yscrollcommand=scroll.set)
+        table_scrollbars(table, self.results)
         self.results.bind("<<TreeviewSelect>>", lambda event: self._results_state())
         self.empty = label(table, "Saved vanity matches appear here.", color=MUTED)
         self.empty.configure(bg=CARD)
